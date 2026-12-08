@@ -4,9 +4,12 @@ import sqlite3
 
 import pytest
 
-from ojdb_core import (build_table_queries, build_where, connect_readonly, describe_value,
-                       export_csv, format_cell, hex_dump, quote_ident, read_structure,
-                       validate_database)
+from ojdb_core import (DISPLAY_TEXT_LIMIT, build_table_queries, build_where, connect_readonly,
+                       describe_value, export_csv, format_cell, hex_dump, quote_ident,
+                       read_structure, validate_database)
+
+needs_generated_columns = pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 31), reason="generated columns need SQLite 3.31")
 
 
 @pytest.fixture
@@ -209,3 +212,79 @@ def test_hex_dump_truncates():
     dump = hex_dump(b"\x00" * 5000, limit=32)
     assert dump.splitlines()[-1] == "... 4.9 KB more not shown"
     assert len(dump.splitlines()) == 3
+
+
+def test_format_cell_cuts_long_text_short():
+    # Laying out a huge string on every repaint made scrolling crawl
+    assert format_cell("x" * (DISPLAY_TEXT_LIMIT * 50)) == ("x" * DISPLAY_TEXT_LIMIT + "…", False)
+    at_limit = "y" * DISPLAY_TEXT_LIMIT
+    assert format_cell(at_limit) == (at_limit, False)
+
+
+def test_queries_cannot_create_other_files(db_path, tmp_path):
+    # mode=ro only covers the opened file; ATTACH and VACUUM INTO would write others
+    target = tmp_path / "created.db"
+    conn = connect_readonly(db_path)
+    try:
+        for sql in (f"ATTACH '{target}' AS other", f"VACUUM INTO '{target}'"):
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(sql)
+            assert not target.exists()
+        assert conn.execute('SELECT COUNT(*) FROM "order"').fetchone() == (3,)
+    finally:
+        conn.close()
+
+
+def test_foreign_keys_use_the_names_the_table_defines(tmp_path):
+    # SQLite matches names case-insensitively, so a reference can be spelled
+    # differently from the table and column it points at
+    path = tmp_path / "case.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE Customers (ID INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY,
+                             cust INTEGER REFERENCES customers(id),
+                             implicit INTEGER REFERENCES CUSTOMERS);
+    """)
+    conn.close()
+    orders = next(t for t in read_structure(str(path))["tables"] if t["name"] == "orders")
+    fks = {column["name"]: column["fk"] for column in orders["columns"]}
+    assert fks["cust"] == ("Customers", "ID")
+    assert fks["implicit"] == ("Customers", "ID")
+
+
+@needs_generated_columns
+def test_generated_columns_are_listed_searched_and_sorted(tmp_path):
+    path = tmp_path / "generated.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE line (id INTEGER PRIMARY KEY, price REAL, qty INTEGER,
+                           total REAL GENERATED ALWAYS AS (price * qty) VIRTUAL);
+        INSERT INTO line (price, qty) VALUES (1.0, 50), (100.0, 1), (5.0, 3);
+    """)
+    conn.commit()
+    conn.close()
+    columns = read_structure(str(path))["tables"][0]["columns"]
+    names = [column["name"] for column in columns]
+    assert names == ["id", "price", "qty", "total"]  # SELECT * returns total too
+    assert columns[3]["generated"] and not columns[2]["generated"]
+
+    query, _, _ = build_table_queries("line", names, order_by="total", descending=True)
+    assert [row[3] for row in run(str(path), query, [])] == [100.0, 50.0, 15.0]
+    # 15 only appears in the generated column
+    query, _, params = build_table_queries("line", names, search_text="15")
+    assert [row[0] for row in run(str(path), query, params)] == [3]
+
+
+def test_hidden_virtual_table_columns_are_left_out(tmp_path):
+    path = tmp_path / "fts.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE VIRTUAL TABLE docs USING fts5(title, body)")
+    except sqlite3.OperationalError:
+        pytest.skip("SQLite was built without FTS5")
+    finally:
+        conn.close()
+    tables = {table["name"]: table for table in read_structure(str(path))["tables"]}
+    # SELECT * leaves out FTS5's hidden "docs" and "rank" columns, so the viewer must too
+    assert [column["name"] for column in tables["docs"]["columns"]] == ["title", "body"]

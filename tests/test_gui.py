@@ -8,10 +8,14 @@ import pytest
 pytest.importorskip("PyQt6.QtWidgets")
 
 from PyQt6.QtCore import QMimeData, QPointF, QSettings, Qt, QUrl
-from PyQt6.QtGui import QDropEvent
+from PyQt6.QtGui import QColor, QDropEvent, QPalette
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 import sqlite_browser as sb
+from ojdb_core import DISPLAY_TEXT_LIMIT
+
+needs_generated_columns = pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 31), reason="generated columns need SQLite 3.31")
 
 
 @pytest.fixture(scope="session")
@@ -177,7 +181,7 @@ def test_recent_files(app, window, db_path, tmp_path, errors):
     assert sb.SQLiteBrowser().recent_files() == [db_path]
 
 
-def test_query_tab(app, window, db_path):
+def test_query_tab(app, window, db_path, tmp_path):
     assert run_query(app, window, "SELECT 1") == "No database loaded"
     window.load_database(db_path)
     before = os.stat(db_path).st_mtime_ns
@@ -195,6 +199,11 @@ def test_query_tab(app, window, db_path):
     
     assert "readonly" in run_query(app, window, 'DELETE FROM "order"')
     assert os.stat(db_path).st_mtime_ns == before
+
+    # Nor can a query write some other file
+    copy = tmp_path / "copy.db"
+    assert "authoriz" in run_query(app, window, f"VACUUM INTO '{copy}'")
+    assert not copy.exists()
 
 
 def test_runaway_query_can_be_cancelled(app, window, db_path):
@@ -319,3 +328,209 @@ def test_drop_file_opens_database(app, window, db_path):
     window.dropEvent(event)
     assert window.db_path == db_path
     assert window.tree_widget.topLevelItem(0).text(0) == "gui test.db"
+
+
+def make_db(path, script):
+    conn = sqlite3.connect(path)
+    conn.executescript(script)
+    conn.commit()
+    conn.close()
+    return str(path)
+
+
+def test_long_text_is_cut_short_in_the_grid_only(app, window, tmp_path):
+    body = "lorem ipsum " * 20000  # 240 KB on one line made every scroll step take ~0.7 s
+    path = tmp_path / "long.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+    conn.execute("INSERT INTO docs (body) VALUES (?)", (body,))
+    conn.commit()
+    conn.close()
+    assert window.load_database(str(path))
+    window.select_table("docs")
+    pump(app, lambda: window.table_model.rowCount() == 1)
+
+    index = window.table_model.index(0, 1)
+    assert window.table_model.data(index) == body[:DISPLAY_TEXT_LIMIT] + "…"
+    # Copying and Cell Details still get all of it
+    window.table_view.setCurrentIndex(index)
+    sb.copy_selection(window.table_view)
+    assert app.clipboard().text() == "1\t" + body
+    window.open_details(window.table_view, index)
+    assert window.detail_text.toPlainText() == body
+
+
+def test_follow_foreign_key_spelled_in_another_case(app, window, tmp_path, errors):
+    path = make_db(tmp_path / "case.db", """
+        CREATE TABLE Customers (ID INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, cust INTEGER REFERENCES customers(id));
+        INSERT INTO Customers (name) VALUES ('a'), ('b'), ('c'), ('d');
+        INSERT INTO orders (cust) VALUES (2);
+    """)
+    assert window.load_database(path)
+    window.select_table("orders")
+    pump(app, lambda: window.table_model.rowCount() == 1)
+    reference = window.reference_for(window.table_view, window.table_model.index(0, 1))
+    assert reference == ("Customers", "ID", 2)
+
+    # This used to show every customer, with the column filter left on All Columns
+    window.follow_reference(*reference)
+    pump(app, lambda: window.table_model.columns == ["ID", "name"])
+    assert window.table_model.rows == [(2, "b")]
+    assert window.column_combo.currentText() == "ID"
+    assert not errors
+
+
+@needs_generated_columns
+def test_sort_by_generated_column(app, window, tmp_path):
+    path = make_db(tmp_path / "generated.db", """
+        CREATE TABLE line (id INTEGER PRIMARY KEY, price REAL, qty INTEGER,
+                           total REAL GENERATED ALWAYS AS (price * qty) VIRTUAL);
+        INSERT INTO line (price, qty) VALUES (1.0, 50), (100.0, 1), (5.0, 3);
+    """)
+    assert window.load_database(path)
+    table_item = window.tree_widget.topLevelItem(0).child(0).child(0)
+    assert "total: REAL (GENERATED)" in tree_labels(table_item)
+
+    window.select_table("line")
+    pump(app, lambda: window.table_model.rowCount() == 3)
+    window.header_clicked(3)
+    window.header_clicked(3)
+    # The header used to show a sort arrow while the rows stayed unsorted
+    pump(app, lambda: [row[3] for row in window.table_model.rows] == [100.0, 50.0, 15.0])
+    header = window.table_view.horizontalHeader()
+    assert header.sortIndicatorSection() == 3
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+
+
+def test_refresh_reloads_rows_and_keeps_the_view(app, window, db_path, errors):
+    open_table(app, window, db_path)
+    window.column_combo.setCurrentText("my col")
+    window.search_input.setText("name1")
+    pump(app, lambda: window.total_rows_label.text() == "Total: 111 rows")
+    window.next_page()
+    pump(app, lambda: window.table_model.headerData(0, Qt.Orientation.Vertical) == "101")
+
+    # Another program changes the database
+    conn = sqlite3.connect(db_path)
+    conn.execute("""INSERT INTO "order" ("my col", qty) VALUES ('name1000', 1)""")
+    conn.execute('ALTER TABLE "order" ADD COLUMN extra TEXT')
+    conn.commit()
+    conn.close()
+
+    window.refresh_database()
+    pump(app, lambda: window.total_rows_label.text() == "Total: 112 rows")
+    assert window.page_label.text() == "Page 2 of 2"
+    assert window.column_combo.currentText() == "my col"
+    assert window.search_input.text() == "name1"
+    assert window.table_model.columns[-1] == "extra" and "extra" in window.current_columns
+    assert window.tree_widget.currentItem().text(0) == "order"
+    assert not errors
+
+
+def test_refresh_after_the_table_is_dropped(app, window, db_path, errors):
+    open_table(app, window, db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute('DROP TABLE "order"')
+    conn.commit()
+    conn.close()
+
+    window.refresh_database()
+    for _ in range(20):  # Give a stray query the chance to report an error
+        app.processEvents()
+        time.sleep(0.01)
+    assert window.current_table is None
+    assert window.table_model.rowCount() == 0
+    assert window.total_rows_label.text() == "" and not window.next_button.isEnabled()
+    assert not window.export_action.isEnabled()
+    assert not errors
+
+
+def test_header_click_on_a_column_the_schema_does_not_list(app, window, db_path):
+    open_table(app, window, db_path)
+    # Another program adds a column, which the next page shows before a refresh
+    conn = sqlite3.connect(db_path)
+    conn.execute('ALTER TABLE "order" ADD COLUMN extra TEXT')
+    conn.commit()
+    conn.close()
+    window.next_page()
+    pump(app, lambda: window.table_model.columns[-1:] == ["extra"])
+
+    window.header_clicked(4)
+    for _ in range(20):
+        app.processEvents()
+        time.sleep(0.01)
+    # The query can't sort on it until the structure is reread, so don't claim it does
+    assert window.sort_column is None
+    assert not window.table_view.horizontalHeader().isSortIndicatorShown()
+
+
+def test_column_widths_survive_paging_and_sorting(app, window, db_path):
+    open_table(app, window, db_path)
+    window.table_view.setColumnWidth(1, 420)
+    window.next_page()
+    pump(app, lambda: window.table_model.headerData(0, Qt.Orientation.Vertical) == "101")
+    window.header_clicked(2)
+    pump(app, lambda: window.table_model.headerData(0, Qt.Orientation.Vertical) == "1")
+    assert window.table_view.columnWidth(1) == 420
+
+
+def test_desktop_identity(app):
+    sb.configure_app(app)
+    # Wayland compositors match the window to ojdb-viewer.desktop by this
+    # name, for its icon and window rules; without it they see "python3"
+    assert app.desktopFileName() == "ojdb-viewer"
+    assert not app.windowIcon().isNull()
+
+
+@pytest.mark.parametrize("requested, bundled_qt, expected", [
+    (None, True, "xdgdesktopportal"),        # e.g. Hyprland: Qt picks a theme without dark mode
+    ("qtengine", True, "xdgdesktopportal"),  # a distro theme the bundled Qt can't load
+    ("kde", True, "kde"),                    # one it can, so it's left alone
+    ("qtengine", False, "qtengine"),         # a distro Qt loads distro themes itself
+])
+def test_bundled_qt_follows_the_desktop_color_scheme(monkeypatch, requested, bundled_qt, expected):
+    monkeypatch.setattr(sb.sys, "platform", "linux")
+    monkeypatch.setattr(sb, "qt_is_bundled", lambda: bundled_qt)
+    monkeypatch.setenv("QT_QPA_PLATFORMTHEME", requested or "")  # Restored after the test
+    if requested is None:
+        monkeypatch.delenv("QT_QPA_PLATFORMTHEME")
+    sb.follow_desktop_color_scheme()
+    assert os.environ.get("QT_QPA_PLATFORMTHEME") == expected
+
+
+# A stock light theme (Fusion), and a dark one (Omarchy's Tokyo Night via qtengine)
+THEMES = {
+    "light": {"Window": "#efefef", "WindowText": "#000000", "Base": "#ffffff",
+              "Text": "#000000", "PlaceholderText": "#80000000"},
+    "dark": {"Window": "#13141c", "WindowText": "#a9b1d6", "Base": "#1a1b26",
+             "Text": "#a9b1d6", "PlaceholderText": "#787e9a"},
+}
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_status_text_is_readable_in_light_and_dark_themes(app, tmp_path, errors, theme):
+    assert sb.contrast_ratio(QColor("black"), QColor("white")) == pytest.approx(21)
+    original = app.palette()
+    palette = QPalette(original)
+    for role, color in THEMES[theme].items():
+        palette.setColor(getattr(QPalette.ColorRole, role), QColor(color))
+    app.setPalette(palette)
+    QSettings.setPath(QSettings.Format.NativeFormat, QSettings.Scope.UserScope, str(tmp_path / "config"))
+    window = sb.SQLiteBrowser()
+    try:
+        window.set_query_status("no such table: x", is_error=True)
+        # Hard-coded greys and red used to fall to ~3.2:1 on the dark theme
+        for label in (window.total_rows_label, window.detail_summary, window.query_status):
+            label.ensurePolished()
+            text = label.palette().color(QPalette.ColorRole.WindowText)
+            background = label.palette().color(QPalette.ColorRole.Window)
+            assert sb.contrast_ratio(text, background) >= 4.5, label.text()
+        # NULL and BLOB markers use the theme's own hint color
+        model = window.table_model
+        model.set_results([(None,)], ["value"])
+        assert model.data(model.index(0, 0), Qt.ItemDataRole.ForegroundRole) == \
+            palette.color(QPalette.ColorRole.PlaceholderText)
+    finally:
+        window.close()
+        app.setPalette(original)
