@@ -1,6 +1,7 @@
 import csv
 import os
 import sqlite3
+import sys
 
 import pytest
 
@@ -142,6 +143,95 @@ def test_exact_match(db_path):
     # Wildcards are literal in exact mode too
     query, _, params = build_table_queries("order", COLUMNS, "%", "my col", exact=True)
     assert run(db_path, query, params) == []
+
+
+def test_exact_match_keeps_surrounding_spaces(tmp_path):
+    # Following a foreign key to " pad" used to land on "pad"
+    path = str(tmp_path / "spaces.db")
+    make_db(path, "CREATE TABLE t (id TEXT PRIMARY KEY)", "INSERT INTO t VALUES (' pad'), ('pad')")
+    query, _, params = build_table_queries("t", ["id"], " pad", "id", exact=True)
+    assert run(path, query, params) == [(" pad",)]
+
+
+def make_db(path, *statements):
+    conn = sqlite3.connect(path)
+    for statement in statements:
+        conn.execute(statement)
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture
+def badly_encoded_db(tmp_path):
+    """One of its two names is Latin-1 bytes stored as TEXT"""
+    path = str(tmp_path / "latin1.db")
+    make_db(path, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+            "INSERT INTO t VALUES (1, 'tea'), (2, CAST(x'636166e9' AS TEXT))")
+    return path
+
+
+def test_text_that_is_not_utf8_does_not_hide_the_table(badly_encoded_db, tmp_path):
+    query, _, params = build_table_queries("t", ["id", "name"])
+    assert run(badly_encoded_db, query, params) == [(1, "tea"), (2, "caf\ufffd")]
+    out = tmp_path / "out.csv"
+    assert export_csv(badly_encoded_db, str(out), "t", ["id", "name"]) == 2
+    assert "caf\ufffd" in out.read_text(encoding="utf-8")
+
+
+def links_to(db_path, tmp_path):
+    """Other names for the database, where the platform allows links"""
+    paths = []
+    for make_link in (os.symlink, os.link):
+        path = str(tmp_path / f"{make_link.__name__}.csv")
+        try:
+            make_link(db_path, path)
+        except OSError:
+            continue
+        paths.append(path)
+    return paths
+
+
+def test_export_refuses_to_overwrite_the_open_database(db_path, tmp_path):
+    with open(db_path, "rb") as f:
+        before = f.read()
+    names = [db_path, os.path.join(os.path.dirname(db_path), ".", "test.db"),
+             db_path + "-wal", db_path + "-journal"]
+    for out in names + links_to(db_path, tmp_path):
+        with pytest.raises(ValueError):
+            export_csv(db_path, out, "order", COLUMNS)
+    with open(db_path, "rb") as f:
+        assert f.read() == before
+    assert not os.path.exists(db_path + "-wal")
+
+
+def test_failed_export_leaves_the_existing_file_alone(tmp_path):
+    path = str(tmp_path / "fails.db")
+    # abs() of the smallest integer overflows, so reading fails after some rows
+    make_db(path, "CREATE TABLE t (n INTEGER)",
+            "INSERT INTO t VALUES (1), (2), (-9223372036854775808)",
+            "CREATE VIEW v AS SELECT abs(n) AS n FROM t")
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    out = folder / "v.csv"
+    out.write_text("last week's export")
+    with pytest.raises(sqlite3.Error):
+        export_csv(path, str(out), "v", ["n"])
+    assert out.read_text() == "last week's export"
+    assert os.listdir(folder) == ["v.csv"]  # Nothing half-written left behind
+
+
+def test_export_replaces_an_existing_file(db_path, tmp_path):
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    out = folder / "out.csv"
+    out.write_text("old")
+    if sys.platform != "win32":
+        out.chmod(0o640)
+    assert export_csv(db_path, str(out), "order", COLUMNS) == 3
+    assert out.read_text(encoding="utf-8").startswith("id,my col")
+    assert os.listdir(folder) == ["out.csv"]
+    if sys.platform != "win32":
+        assert out.stat().st_mode & 0o777 == 0o640
 
 
 @pytest.fixture

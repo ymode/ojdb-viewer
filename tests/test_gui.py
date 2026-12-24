@@ -162,6 +162,35 @@ def test_export_applies_filter_and_sort_to_all_pages(app, window, db_path, tmp_p
     assert rows[2][3] == "0x0102"
 
 
+def test_export_over_the_open_database_is_refused(app, window, db_path, errors, monkeypatch):
+    open_table(app, window, db_path)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (db_path, "")))
+    window.export_data()
+    pump(app, lambda: errors)
+    assert "database being viewed" in errors[0]
+    assert window.export_action.isEnabled()
+    # The table is still there to browse
+    window.next_page()
+    pump(app, lambda: window.table_model.headerData(0, Qt.Orientation.Vertical) == "101")
+    assert len(errors) == 1
+
+
+def test_browse_and_query_text_that_is_not_utf8(app, window, tmp_path, errors):
+    path = str(tmp_path / "latin1.db")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO t VALUES (1, 'tea'), (2, CAST(x'636166e9' AS TEXT))")
+    conn.commit()
+    conn.close()
+    
+    assert window.load_database(path)
+    window.select_table("t")
+    pump(app, lambda: window.table_model.rowCount() == 2)
+    assert cell(window.table_model, 1, 1) == "caf\ufffd"
+    assert run_query(app, window, "SELECT name FROM t").startswith("2 rows")
+    assert not errors
+
+
 def test_recent_files(app, window, db_path, tmp_path, errors):
     other = tmp_path / "other.db"
     sqlite3.connect(other).close()
