@@ -6,6 +6,7 @@ A Python Qt6 application for browsing SQLite database files.
 
 import sys
 import os
+import threading
 import time
 import PyQt6
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
@@ -19,7 +20,8 @@ from PyQt6.QtCore import (Qt, QAbstractTableModel, QLibraryInfo, QModelIndex, QS
 from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QPalette, QPixmap, QShortcut
 
 from ojdb_core import (build_table_queries, connect_readonly, csv_value, describe_value,
-                       export_csv, format_cell, read_structure, validate_database)
+                       export_csv, export_query_csv, format_cell, read_structure,
+                       validate_database, write_csv)
 
 
 class DatabaseWorker(QThread):
@@ -224,12 +226,39 @@ class ExportWorker(QThread):
         self.out_path = out_path
         self.view = view
     
+    def export(self):
+        """Write the file; returns row count"""
+        return export_csv(self.db_path, self.out_path, **self.view)
+    
     def run(self):
         try:
-            row_count = export_csv(self.db_path, self.out_path, **self.view)
+            row_count = self.export()
             self.export_done.emit(self.out_path, row_count)
         except Exception as e:
             self.error_occurred.emit(str(e))
+
+
+class QueryExportWorker(ExportWorker):
+    """Worker thread that writes the results of a user-written query to a CSV file"""
+    
+    def __init__(self, db_path, out_path, sql, column_names, rows, truncated):
+        super().__init__(db_path, out_path)
+        self.sql = sql
+        self.column_names = column_names
+        self.rows = rows
+        self.truncated = truncated
+        self.cancelled = threading.Event()
+    
+    def cancel(self):
+        """Abort the export; safe to call from the UI thread"""
+        self.cancelled.set()
+    
+    def export(self):
+        """Write the rows on screen, or run the query again if they aren't all there"""
+        if self.truncated:
+            return export_query_csv(self.db_path, self.out_path, self.sql,
+                                    is_cancelled=self.cancelled.is_set)
+        return write_csv(self.db_path, self.out_path, self.column_names, self.rows)
 
 
 def contrast_ratio(color, background):
@@ -273,6 +302,9 @@ class SQLiteBrowser(QMainWindow):
         self.settings = QSettings()
         self.query_request_id = 0
         self.query_worker = None
+        self.query_sql = ""  # The statement last run
+        self.query_result = None  # (sql, truncated) behind the rows in the query grid
+        self.export_worker = None  # The export in progress; one at a time
         self.structure = {"tables": [], "views": [], "indexes": []}
         self.table_items = {}  # Table/view name -> tree item
         self.foreign_keys = {}  # Column of the current table -> (table, column) it references
@@ -329,6 +361,9 @@ class SQLiteBrowser(QMainWindow):
         
         # Schema tab
         self.create_schema_tab()
+        
+        # Export acts on the tab in front
+        self.tab_widget.currentChanged.connect(self.update_export_controls)
         
         # Set splitter proportions (tree: data = 1:3 ratio)
         splitter.setSizes([350, 1050])
@@ -398,11 +433,11 @@ class SQLiteBrowser(QMainWindow):
         
         tools_menu.addSeparator()
         
-        # Export data action, enabled once a table is selected
+        # Export data action, enabled once the tab in front has something to export
         self.export_action = tools_menu.addAction('&Export Data...')
         self.export_action.setShortcut('Ctrl+E')
-        self.export_action.setStatusTip('Export the current table view (all pages) to CSV')
-        self.export_action.triggered.connect(self.export_data)
+        self.export_action.setStatusTip('Export the current table view (all pages) or query results to CSV')
+        self.export_action.triggered.connect(self.export_current_tab)
         self.export_action.setEnabled(False)
         
         # View menu
@@ -475,18 +510,77 @@ class SQLiteBrowser(QMainWindow):
         if not self.load_database(db_path):
             self.remove_recent_file(db_path)
     
-    def export_data(self):
-        """Export every row of the current view (filter and sort applied) to CSV"""
-        if not self.db_path or not self.current_table:
-            return
+    def on_query_tab(self):
+        """True while the Query tab is in front"""
+        return self.tab_widget.currentIndex() == 1
+    
+    def update_export_controls(self):
+        """Enable the export action and button when there is something to export"""
+        idle = self.export_worker is None  # One export at a time
+        has_results = self.query_result is not None
+        self.export_action.setEnabled(
+            idle and (has_results if self.on_query_tab() else self.current_table is not None))
         
+        exporting_query = isinstance(self.export_worker, QueryExportWorker)
+        self.export_query_button.setText("Cancel Export" if exporting_query else "Export...")
+        self.export_query_button.setEnabled(exporting_query or (idle and has_results))
+    
+    def export_current_tab(self):
+        """Export the query results from the Query tab, and the table view from the others"""
+        if self.on_query_tab():
+            self.export_query_results()
+        else:
+            self.export_data()
+    
+    def choose_export_path(self, name):
+        """Ask where to save an export; returns "" if the user cancels"""
         default_dir = self.settings.value("exportDir") or os.path.dirname(self.db_path)
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "Export Data", os.path.join(default_dir, f"{self.current_table}.csv"),
+            self, "Export Data", os.path.join(default_dir, f"{name}.csv"),
             "CSV Files (*.csv);;All Files (*)")
+        if out_path:
+            self.settings.setValue("exportDir", os.path.dirname(out_path))
+        return out_path
+    
+    def start_export(self, worker, description):
+        """Run an export worker"""
+        worker.export_done.connect(self.export_finished)
+        worker.error_occurred.connect(self.export_failed)
+        worker.finished.connect(lambda w=worker: self.worker_finished(w))
+        self.workers.add(worker)
+        self.export_worker = worker
+        self.update_export_controls()
+        self.update_status_bar(f"Exporting {description}...", os.path.basename(self.db_path))
+        worker.start()
+    
+    def export_or_cancel_query(self):
+        """Export button doubles as Cancel while query results are being exported"""
+        if isinstance(self.export_worker, QueryExportWorker):
+            self.export_worker.cancel()
+        else:
+            self.export_query_results()
+    
+    def export_query_results(self):
+        """Export every row of the last query's results to CSV"""
+        if self.export_worker or not self.query_result:
+            return
+        # Taken before the dialog, in case a running query replaces them meanwhile
+        db_path, (sql, truncated) = self.db_path, self.query_result
+        column_names, rows = self.query_model.columns, self.query_model.rows
+        out_path = self.choose_export_path("query")
+        if out_path:
+            self.start_export(
+                QueryExportWorker(db_path, out_path, sql, column_names, rows, truncated),
+                "query results")
+    
+    def export_data(self):
+        """Export every row of the current view (filter and sort applied) to CSV"""
+        if self.export_worker or not self.db_path or not self.current_table:
+            return
+        
+        out_path = self.choose_export_path(self.current_table)
         if not out_path:
             return
-        self.settings.setValue("exportDir", os.path.dirname(out_path))
         
         worker = ExportWorker(
             self.db_path, out_path,
@@ -495,23 +589,22 @@ class SQLiteBrowser(QMainWindow):
             selected_column=self.column_combo.currentText(),
             order_by=self.sort_column, descending=self.sort_descending,
             exact=self.exact_checkbox.isChecked())
-        worker.export_done.connect(self.export_finished)
-        worker.error_occurred.connect(self.export_failed)
-        worker.finished.connect(lambda w=worker: self.worker_finished(w))
-        self.workers.add(worker)
-        self.export_action.setEnabled(False)  # One export at a time
-        self.update_status_bar(f"Exporting '{self.current_table}'...", os.path.basename(self.db_path))
-        worker.start()
+        self.start_export(worker, f"'{self.current_table}'")
     
     def export_finished(self, out_path, row_count):
         """Report a completed export"""
-        self.export_action.setEnabled(self.current_table is not None)
+        self.export_worker = None
+        self.update_export_controls()
         db_name = os.path.basename(self.db_path) if self.db_path else None
         self.update_status_bar(f"Exported {row_count} rows to {out_path}", db_name)
     
     def export_failed(self, error_message):
-        """Report a failed export"""
-        self.export_action.setEnabled(self.current_table is not None)
+        """Report a failed or cancelled export"""
+        worker, self.export_worker = self.export_worker, None
+        self.update_export_controls()
+        if isinstance(worker, QueryExportWorker) and worker.cancelled.is_set():
+            self.update_status_bar("Export cancelled", os.path.basename(self.db_path))
+            return
         QMessageBox.critical(self, "Export Error", f"Failed to export data:\n{error_message}")
     
     def refresh_database(self):
@@ -548,7 +641,7 @@ class SQLiteBrowser(QMainWindow):
                          "• Search and filter data\n"
                          "• Run read-only SQL queries\n"
                          "• Inspect cells and follow foreign keys\n"
-                         "• Export data to CSV\n"
+                         "• Export data and query results to CSV\n"
                          "• View database schema\n\n"
                          "Built with Python and PyQt6")
     
@@ -677,6 +770,13 @@ class SQLiteBrowser(QMainWindow):
         self.query_status.setWordWrap(True)
         controls_layout.addWidget(self.query_status, 1)
         
+        self.export_query_button = QPushButton("Export...")
+        self.export_query_button.setToolTip(
+            f"Save every row of these results to CSV, including any past the {MAX_QUERY_ROWS:,} shown")
+        self.export_query_button.clicked.connect(self.export_or_cancel_query)
+        self.export_query_button.setEnabled(False)
+        controls_layout.addWidget(self.export_query_button)
+        
         editor_layout.addLayout(controls_layout)
         query_splitter.addWidget(editor_widget)
         
@@ -722,6 +822,7 @@ class SQLiteBrowser(QMainWindow):
             return
         
         self.query_request_id += 1
+        self.query_sql = sql
         worker = QueryWorker(self.query_request_id, self.db_path, sql, MAX_QUERY_ROWS)
         worker.query_done.connect(self.query_finished)
         worker.error_occurred.connect(self.query_failed)
@@ -744,6 +845,8 @@ class SQLiteBrowser(QMainWindow):
         if request_id != self.query_request_id:
             return
         self.query_model.set_results(rows, column_names)
+        self.query_result = (self.query_sql, truncated) if column_names else None
+        self.update_export_controls()
         size_columns(self.query_view, column_names)
         
         if not column_names:
@@ -805,7 +908,7 @@ class SQLiteBrowser(QMainWindow):
     
     def refresh_details(self):
         """Show the current cell of whichever result view is on screen"""
-        view = self.query_view if self.tab_widget.currentIndex() == 1 else self.table_view
+        view = self.query_view if self.on_query_tab() else self.table_view
         self.show_details(view, view.currentIndex())
     
     def open_details(self, view, index):
@@ -923,6 +1026,7 @@ class SQLiteBrowser(QMainWindow):
             validate_database(db_path)
             
             self.db_path = os.path.abspath(db_path)
+            self.query_result = None
             self.clear_table()  # Also drops results still in flight for the old database
             # Results from the previous database no longer apply
             self.query_request_id += 1
@@ -955,7 +1059,7 @@ class SQLiteBrowser(QMainWindow):
         self.total_rows_label.setText("")
         self.prev_button.setEnabled(False)
         self.next_button.setEnabled(False)
-        self.export_action.setEnabled(False)
+        self.update_export_controls()
 
     def populate_tree(self):
         """Populate tree widget with database structure"""
@@ -1066,9 +1170,9 @@ class SQLiteBrowser(QMainWindow):
         
         if name in self.table_items:
             self.tree_widget.setCurrentItem(self.table_items[name])
-        self.export_action.setEnabled(True)
         self.load_table_data()
         self.tab_widget.setCurrentIndex(0)  # Switch to data tab
+        self.update_export_controls()
     
     def load_table_data(self):
         """Load data for current table"""
