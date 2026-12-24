@@ -86,7 +86,7 @@ Windows:     run_portable.bat
 
 REQUIREMENTS:
 ------------
-- Python 3.6 or higher
+- Python 3.9 or higher
 - Internet connection (first run only, to download dependencies)
 
 FIRST RUN:

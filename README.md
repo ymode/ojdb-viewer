@@ -54,6 +54,7 @@ python sqlite_browser.py
 - Select a specific column to search within, or leave "All Columns" to search every column
 - Click a column header to sort the whole table by that column (click again to reverse)
 - NULL values and BLOBs are shown as grey italic `NULL` / `<BLOB size>` markers
+- Text that isn't valid UTF-8 is shown, copied and exported with `�` in place of the bytes that can't be read
 - Tick "Exact" to match whole values instead of substrings
 - Tools → Refresh (F5) rereads the database after another program changes it, keeping your search, sort and page
 
@@ -76,6 +77,7 @@ python sqlite_browser.py
 - Tools → Export Data (Ctrl+E) writes every row of the current view to a CSV file, not just the visible page
 - The active search filter and sort order are applied to the export
 - NULL values are written as empty fields and BLOBs as `0x` hex strings
+- An existing file is only replaced once the export has finished, and the open database can't be chosen as the target
 
 ### Viewing Schema
 - Click the "Schema" tab to see all CREATE statements for the database
@@ -119,7 +121,7 @@ The GUI tests run headless (Qt's `offscreen` platform), so no display is needed.
 
 ## System Requirements
 
-- Python 3.6+
+- Python 3.9+
 - PyQt6
 - SQLite3 (included with Python)
 - Linux, Windows, or macOS
