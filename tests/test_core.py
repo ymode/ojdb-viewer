@@ -6,8 +6,8 @@ import sys
 import pytest
 
 from ojdb_core import (DISPLAY_TEXT_LIMIT, build_table_queries, build_where, connect_readonly,
-                       describe_value, export_csv, format_cell, hex_dump, quote_ident,
-                       read_structure, validate_database)
+                       describe_value, export_csv, export_query_csv, format_cell, hex_dump,
+                       quote_ident, read_structure, validate_database, write_csv)
 
 needs_generated_columns = pytest.mark.skipif(
     sqlite3.sqlite_version_info < (3, 31), reason="generated columns need SQLite 3.31")
@@ -232,6 +232,39 @@ def test_export_replaces_an_existing_file(db_path, tmp_path):
     assert os.listdir(folder) == ["out.csv"]
     if sys.platform != "win32":
         assert out.stat().st_mode & 0o777 == 0o640
+
+
+def test_export_query_csv(db_path, tmp_path):
+    out = tmp_path / "out.csv"
+    sql = 'SELECT qty, qty, data AS "a,b" FROM "order" ORDER BY qty'
+    assert export_query_csv(db_path, str(out), sql) == 3
+    with open(out, newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert rows == [["qty", "qty", "a,b"], ["9", "9", ""], ["10", "10", "0x0001"], ["123", "123", ""]]
+
+
+def test_write_csv_refuses_the_database(db_path):
+    with pytest.raises(ValueError):
+        write_csv(db_path, db_path, ["a"], [(1,)])
+    validate_database(db_path)
+
+
+def test_export_query_csv_can_be_cancelled(db_path, tmp_path):
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    out = folder / "out.csv"
+    out.write_text("old")
+    checks = []
+
+    def is_cancelled():
+        checks.append(1)
+        return len(checks) > 5
+
+    endless = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r"
+    with pytest.raises(sqlite3.OperationalError):
+        export_query_csv(db_path, str(out), endless, is_cancelled=is_cancelled)
+    assert out.read_text() == "old"
+    assert os.listdir(folder) == ["out.csv"]
 
 
 @pytest.fixture

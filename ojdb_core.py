@@ -170,44 +170,64 @@ def is_database_file(db_path, path):
     return False
 
 
-def export_csv(db_path, out_path, table, columns, search_text="",
-               selected_column=None, order_by=None, descending=False, exact=False):
-    """Write every row matching the current view to out_path; returns row count.
+def refuse_database_target(db_path, out_path):
+    """Raise if an export to out_path would overwrite the database"""
+    if is_database_file(db_path, out_path):
+        raise ValueError("That is the database being viewed. Choose another file name.")
+
+
+def write_csv(db_path, out_path, column_names, rows):
+    """Write rows, read from db_path, to out_path; returns row count.
 
     out_path is only replaced once every row is written, so a failed export
     leaves an existing file as it was.
     """
-    if is_database_file(db_path, out_path):
-        raise ValueError("That is the database being viewed. Choose another file name.")
-
-    query, _, params = build_table_queries(
-        table, columns, search_text, selected_column, order_by, descending, limit=None,
-        exact=exact)
-
+    refuse_database_target(db_path, out_path)
     out_path = os.path.realpath(out_path)  # Write through a symlink, don't replace it
     partial_path = f"{out_path}.{uuid.uuid4().hex[:8]}.part"
-    conn = connect_readonly(db_path)
     try:
-        cursor = conn.execute(query, params)
         with open(partial_path, "x", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow([description[0] for description in cursor.description])
+            writer.writerow(column_names)
             row_count = 0
-            # Stream in chunks so large tables aren't held in memory
-            while True:
-                rows = cursor.fetchmany(1000)
-                if not rows:
-                    break
-                writer.writerows([csv_value(v) for v in row] for row in rows)
-                row_count += len(rows)
+            for row in rows:
+                writer.writerow([csv_value(v) for v in row])
+                row_count += 1
         if os.path.exists(out_path):
             shutil.copymode(out_path, partial_path)
         os.replace(partial_path, out_path)
         return row_count
     finally:
-        conn.close()
         if os.path.exists(partial_path):
             os.remove(partial_path)
+
+
+def export_query_csv(db_path, out_path, sql, params=(), is_cancelled=None):
+    """Run a query and write every row it returns to out_path; returns row count.
+
+    is_cancelled is called every so often while the query runs, and stops it
+    with an sqlite3.OperationalError once it returns True.
+    """
+    refuse_database_target(db_path, out_path)  # Before running what may be a slow query
+    conn = connect_readonly(db_path)
+    try:
+        if is_cancelled:
+            conn.set_progress_handler(is_cancelled, 10000)
+        cursor = conn.execute(sql, params)
+        column_names = [description[0] for description in cursor.description]
+        # The cursor streams, so large results aren't held in memory
+        return write_csv(db_path, out_path, column_names, cursor)
+    finally:
+        conn.close()
+
+
+def export_csv(db_path, out_path, table, columns, search_text="",
+               selected_column=None, order_by=None, descending=False, exact=False):
+    """Write every row matching the current view to out_path; returns row count"""
+    query, _, params = build_table_queries(
+        table, columns, search_text, selected_column, order_by, descending, limit=None,
+        exact=exact)
+    return export_query_csv(db_path, out_path, query, params)
 
 
 def read_structure(db_path):

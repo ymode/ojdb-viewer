@@ -9,6 +9,7 @@ pytest.importorskip("PyQt6.QtWidgets")
 
 from PyQt6.QtCore import QMimeData, QPointF, QSettings, Qt, QUrl
 from PyQt6.QtGui import QColor, QDropEvent, QPalette
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 import sqlite_browser as sb
@@ -233,6 +234,96 @@ def test_query_tab(app, window, db_path, tmp_path):
     copy = tmp_path / "copy.db"
     assert "authoriz" in run_query(app, window, f"VACUUM INTO '{copy}'")
     assert not copy.exists()
+
+
+def choose_file(monkeypatch, path):
+    """Answer the save dialog with path; returns the names it suggested"""
+    suggested = []
+
+    def answer(parent, title, default, *args):
+        suggested.append(os.path.basename(default))
+        return str(path), ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(answer))
+    return suggested
+
+
+def click(button):
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+
+def test_export_query_results(app, window, db_path, tmp_path, errors, monkeypatch):
+    out = tmp_path / "out.csv"
+    suggested = choose_file(monkeypatch, out)
+    open_table(app, window, db_path)
+    window.tab_widget.setCurrentIndex(1)
+    app.processEvents()
+    assert not window.export_query_button.isEnabled() and not window.export_action.isEnabled()
+
+    run_query(app, window, 'SELECT id, data FROM "order" WHERE id <= 2')
+    assert window.export_query_button.isEnabled() and window.export_action.isEnabled()
+    # What's exported is what's shown, not what has been typed since
+    window.query_input.setPlainText("SELECT 'something else'")
+    click(window.export_query_button)
+    pump(app, lambda: "Exported 2 rows" in window.status_bar.currentMessage())
+    assert suggested == ["query.csv"]
+    with open(out, newline="", encoding="utf-8") as f:
+        assert list(csv.reader(f)) == [["id", "data"], ["1", ""], ["2", "0x0102"]]
+    assert window.export_query_button.isEnabled()
+
+    # Results of the last database can't be exported from the next one
+    assert window.load_database(SAMPLE_DB)
+    assert not window.export_query_button.isEnabled() and not window.export_action.isEnabled()
+    assert not errors
+
+
+def test_export_action_follows_the_tab_in_front(app, window, db_path, tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    suggested = choose_file(monkeypatch, out)
+    open_table(app, window, db_path)
+    run_query(app, window, "SELECT 1 AS one")
+    window.export_action.trigger()
+    pump(app, lambda: "Exported 250 rows" in window.status_bar.currentMessage())
+    window.tab_widget.setCurrentIndex(1)
+    window.export_action.trigger()
+    pump(app, lambda: "Exported 1 rows" in window.status_bar.currentMessage())
+    assert suggested == ["order.csv", "query.csv"]
+    assert out.read_text().split() == ["one", "1"]
+
+
+def test_export_writes_rows_past_the_query_cap(app, window, db_path, tmp_path, errors, monkeypatch):
+    monkeypatch.setattr(sb, "MAX_QUERY_ROWS", 100)
+    out = tmp_path / "out.csv"
+    choose_file(monkeypatch, out)
+    assert window.load_database(db_path)
+    window.tab_widget.setCurrentIndex(1)
+    assert "first 100 rows" in run_query(app, window, 'SELECT id FROM "order" ORDER BY id')
+    click(window.export_query_button)
+    pump(app, lambda: "Exported 250 rows" in window.status_bar.currentMessage())
+    assert out.read_text().split()[-1] == "250"
+    assert not errors
+
+
+def test_endless_query_export_can_be_cancelled(app, window, db_path, tmp_path, errors, monkeypatch):
+    monkeypatch.setattr(sb, "MAX_QUERY_ROWS", 100)
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    choose_file(monkeypatch, folder / "out.csv")
+    assert window.load_database(db_path)
+    window.tab_widget.setCurrentIndex(1)
+    run_query(app, window,
+              "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r")
+    click(window.export_query_button)
+    assert window.export_query_button.text() == "Cancel Export"
+    assert not window.export_action.isEnabled()
+    pump(app, lambda: os.listdir(folder))  # It has started writing
+
+    click(window.export_query_button)
+    pump(app, lambda: "Export cancelled" in window.status_bar.currentMessage())
+    pump(app, lambda: not window.workers)
+    assert os.listdir(folder) == []
+    assert window.export_query_button.text() == "Export..." and window.export_query_button.isEnabled()
+    assert not errors
 
 
 def test_runaway_query_can_be_cancelled(app, window, db_path):
