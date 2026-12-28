@@ -6,7 +6,10 @@ Database access and query building, kept free of Qt so it can be tested.
 import csv
 import json
 import os
+import shutil
 import sqlite3
+import string
+import uuid
 from urllib.parse import quote
 
 
@@ -15,10 +18,37 @@ def quote_ident(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+_FOLD_ASCII = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def name_key(name):
+    """Fold an SQL name for comparison as SQLite does: case-insensitive, ASCII letters only"""
+    return name.translate(_FOLD_ASCII)
+
+
+def _deny_attach(action, *args):
+    """Authorizer callback that refuses ATTACH and allows everything else"""
+    return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK
+
+
+def decode_text(data):
+    """Decode a TEXT value, marking bytes that aren't valid UTF-8 with U+FFFD.
+
+    SQLite doesn't check the encoding of what it stores, and by default a
+    single bad value makes the whole query fail.
+    """
+    return data.decode("utf-8", "replace")
+
+
 def connect_readonly(db_path):
-    """Open a database read-only; never creates or modifies the file"""
+    """Open a database read-only; never creates or modifies a file"""
     uri = "file:" + quote(os.path.abspath(db_path)) + "?mode=ro"
-    return sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True)
+    # mode=ro only covers this file: ATTACH, and VACUUM INTO (which attaches
+    # its output), could still create and write other files
+    conn.set_authorizer(_deny_attach)
+    conn.text_factory = decode_text
+    return conn
 
 
 def validate_database(db_path):
@@ -46,7 +76,8 @@ def build_where(columns, search_text, selected_column=None, exact=False):
     substring. Returns (clause, params), clause being "" when there is
     nothing to filter on.
     """
-    search_text = search_text.strip()
+    if not exact:  # An exact match includes any surrounding spaces
+        search_text = search_text.strip()
     if not search_text:
         return "", []
 
@@ -97,13 +128,24 @@ def format_size(num_bytes):
         size /= 1024
 
 
+DISPLAY_TEXT_LIMIT = 1000  # Characters of a value shown in a grid cell
+
+
 def format_cell(value):
-    """Return (display_text, is_placeholder) for a cell value"""
+    """Return (display_text, is_placeholder) for a cell value.
+
+    Long text is cut short: laying out a huge string on every repaint makes
+    scrolling crawl, and no column is wide enough to show it anyway. Copying
+    and Cell Details still use the whole value.
+    """
     if value is None:
         return "NULL", True
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<BLOB {format_size(len(value))}>", True
-    return str(value), False
+    text = str(value)
+    if len(text) > DISPLAY_TEXT_LIMIT:
+        text = text[:DISPLAY_TEXT_LIMIT] + "…"
+    return text, False
 
 
 def csv_value(value):
@@ -115,17 +157,39 @@ def csv_value(value):
     return value
 
 
+def is_database_file(db_path, path):
+    """True if path is the database, by any name, or one of SQLite's files beside it"""
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        database_file = os.path.realpath(db_path) + suffix
+        if os.path.realpath(path) == database_file:
+            return True
+        # Also catches hard links and case-insensitive file systems
+        if os.path.exists(path) and os.path.exists(database_file) \
+                and os.path.samefile(path, database_file):
+            return True
+    return False
+
+
 def export_csv(db_path, out_path, table, columns, search_text="",
                selected_column=None, order_by=None, descending=False, exact=False):
-    """Write every row matching the current view to out_path; returns row count"""
+    """Write every row matching the current view to out_path; returns row count.
+
+    out_path is only replaced once every row is written, so a failed export
+    leaves an existing file as it was.
+    """
+    if is_database_file(db_path, out_path):
+        raise ValueError("That is the database being viewed. Choose another file name.")
+
     query, _, params = build_table_queries(
         table, columns, search_text, selected_column, order_by, descending, limit=None,
         exact=exact)
 
+    out_path = os.path.realpath(out_path)  # Write through a symlink, don't replace it
+    partial_path = f"{out_path}.{uuid.uuid4().hex[:8]}.part"
     conn = connect_readonly(db_path)
     try:
         cursor = conn.execute(query, params)
-        with open(out_path, "w", newline="", encoding="utf-8") as f:
+        with open(partial_path, "x", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow([description[0] for description in cursor.description])
             row_count = 0
@@ -136,17 +200,23 @@ def export_csv(db_path, out_path, table, columns, search_text="",
                     break
                 writer.writerows([csv_value(v) for v in row] for row in rows)
                 row_count += len(rows)
+        if os.path.exists(out_path):
+            shutil.copymode(out_path, partial_path)
+        os.replace(partial_path, out_path)
         return row_count
     finally:
         conn.close()
+        if os.path.exists(partial_path):
+            os.remove(partial_path)
 
 
 def read_structure(db_path):
     """Describe the tables, views and indexes in a database.
 
     Returns {"tables": [...], "views": [...], "indexes": [...]}. Tables and
-    views carry their columns; table columns that are foreign keys carry
-    "fk": (referenced_table, referenced_column).
+    views carry their columns, generated ones included; table columns that
+    are foreign keys carry "fk": (referenced_table, referenced_column), named
+    as the referenced table defines them.
     """
     conn = connect_readonly(db_path)
     try:
@@ -157,25 +227,40 @@ def read_structure(db_path):
             return rows
 
         def columns_of(name):
-            info = conn.execute(f"PRAGMA table_info({quote_ident(name)})").fetchall()
+            # Unlike table_info, table_xinfo lists generated columns, which
+            # SELECT * returns. Hidden virtual table columns (hidden = 1) are
+            # left out, as SELECT * leaves them out too.
+            info = conn.execute(f"PRAGMA table_xinfo({quote_ident(name)})").fetchall()
+            if not info:  # SQLite before 3.26 ignores the unknown pragma
+                info = [row + (0,) for row in
+                        conn.execute(f"PRAGMA table_info({quote_ident(name)})")]
             return [{"name": col[1], "type": col[2], "not_null": bool(col[3]),
-                     "pk": bool(col[5]), "fk": None} for col in info]
+                     "pk": bool(col[5]), "generated": col[6] in (2, 3), "fk": None}
+                    for col in info if col[6] != 1]
 
-        def primary_key(name):
-            pk_columns = [col["name"] for col in columns_of(name) if col["pk"]]
-            return pk_columns[0] if len(pk_columns) == 1 else None
+        tables = [{"name": name, "columns": columns_of(name)} for name, _ in names("table")]
+        tables_by_key = {name_key(table["name"]): table for table in tables}
 
-        tables = []
-        for name, _ in names("table"):
-            columns = columns_of(name)
-            by_name = {col["name"]: col for col in columns}
-            for fk in conn.execute(f"PRAGMA foreign_key_list({quote_ident(name)})").fetchall():
+        for table in tables:
+            by_name = {col["name"]: col for col in table["columns"]}
+            for fk in conn.execute(
+                    f"PRAGMA foreign_key_list({quote_ident(table['name'])})").fetchall():
                 ref_table, from_column, to_column = fk[2], fk[3], fk[4]
-                # "REFERENCES other" without a column means other's primary key
-                to_column = to_column or primary_key(ref_table)
+                # The reference is spelled as written, which can differ in
+                # case from the table it points at; use that table's names
+                target = tables_by_key.get(name_key(ref_table))
+                if target:
+                    ref_table = target["name"]
+                    if to_column is None:
+                        # "REFERENCES other" without a column means other's primary key
+                        pk_columns = [col["name"] for col in target["columns"] if col["pk"]]
+                        to_column = pk_columns[0] if len(pk_columns) == 1 else None
+                    else:
+                        to_column = next((col["name"] for col in target["columns"]
+                                          if name_key(col["name"]) == name_key(to_column)),
+                                         to_column)
                 if from_column in by_name and to_column:
                     by_name[from_column]["fk"] = (ref_table, to_column)
-            tables.append({"name": name, "columns": columns})
 
         views = []
         for name, _ in names("view"):

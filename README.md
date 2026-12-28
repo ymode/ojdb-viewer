@@ -17,6 +17,7 @@ A Python Qt6 application for browsing and exploring SQLite database files.
 - **Recent files** - Reopen databases from File → Open Recent; window layout is remembered between sessions
 - **Schema viewer** - View the complete database schema (CREATE statements)
 - **Threaded operations** - Non-blocking database operations for better UI responsiveness
+- **Follows your desktop theme** - Light or dark, including when PyQt6 comes from pip (through the XDG desktop portal on Linux)
 
 ## Installation
 
@@ -53,10 +54,13 @@ python sqlite_browser.py
 - Select a specific column to search within, or leave "All Columns" to search every column
 - Click a column header to sort the whole table by that column (click again to reverse)
 - NULL values and BLOBs are shown as grey italic `NULL` / `<BLOB size>` markers
+- Text that isn't valid UTF-8 is shown, copied and exported with `�` in place of the bytes that can't be read
 - Tick "Exact" to match whole values instead of substrings
+- Tools → Refresh (F5) rereads the database after another program changes it, keeping your search, sort and page
 
 ### Inspecting Cells and Following Foreign Keys
 - Double-click a cell, or press Ctrl+D, to open the Cell Details pane: full text, pretty-printed JSON, or a hex dump with a preview for image BLOBs
+- Very long text is cut short in the table (after 1,000 characters) so scrolling stays fast; Cell Details and copying always use the whole value
 - Right-click a value in a foreign key column and choose "Go to ..." to jump to the row it references
 - Foreign key columns are marked `(FK → table.column)` in the tree
 - Navigate through large datasets using the Previous/Next pagination buttons
@@ -65,6 +69,7 @@ python sqlite_browser.py
 ### Running Queries
 - Open the "Query" tab, write a single SQL statement and press Ctrl+Enter (or click Run)
 - The database is opened read-only, so `INSERT`, `UPDATE`, `DELETE` and similar statements fail with an error instead of changing the file
+- `ATTACH` and `VACUUM INTO` are refused as well, so a query can't create or write any other file either
 - Results are capped at 10,000 rows; add a `LIMIT` or `WHERE` to narrow them
 - While a query is running the Run button becomes Cancel
 
@@ -72,6 +77,7 @@ python sqlite_browser.py
 - Tools → Export Data (Ctrl+E) writes every row of the current view to a CSV file, not just the visible page
 - The active search filter and sort order are applied to the export
 - NULL values are written as empty fields and BLOBs as `0x` hex strings
+- An existing file is only replaced once the export has finished, and the open database can't be chosen as the target
 
 ### Viewing Schema
 - Click the "Schema" tab to see all CREATE statements for the database
@@ -82,6 +88,7 @@ python sqlite_browser.py
 - Expand tables to see individual columns with their types and constraints
 - Primary key columns are marked with (PK)
 - Non-nullable columns are marked with (NOT NULL)
+- Generated columns are marked with (GENERATED), and can be searched and sorted like any other
 
 ## Sample Database
 
@@ -114,7 +121,7 @@ The GUI tests run headless (Qt's `offscreen` platform), so no display is needed.
 
 ## System Requirements
 
-- Python 3.6+
+- Python 3.9+
 - PyQt6
 - SQLite3 (included with Python)
 - Linux, Windows, or macOS

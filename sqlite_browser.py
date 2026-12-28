@@ -7,15 +7,16 @@ A Python Qt6 application for browsing SQLite database files.
 import sys
 import os
 import time
+import PyQt6
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QPushButton, QTableView, QAbstractItemView,
                              QTreeWidget, QTreeWidgetItem, QSplitter, QFileDialog,
                              QMessageBox, QLineEdit, QLabel, QHeaderView, QTabWidget,
                              QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QStatusBar,
                              QCheckBox, QDockWidget, QMenu)
-from PyQt6.QtCore import (Qt, QAbstractTableModel, QModelIndex, QSettings, QThread, QTimer,
-                          pyqtSignal)
-from PyQt6.QtGui import QColor, QFont, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import (Qt, QAbstractTableModel, QLibraryInfo, QModelIndex, QSettings, QThread,
+                          QTimer, pyqtSignal)
+from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QPalette, QPixmap, QShortcut
 
 from ojdb_core import (build_table_queries, connect_readonly, csv_value, describe_value,
                        export_csv, format_cell, read_structure, validate_database)
@@ -107,7 +108,6 @@ class ResultModel(QAbstractTableModel):
         self.row_offset = 0
         self.placeholder_font = QFont()
         self.placeholder_font.setItalic(True)
-        self.placeholder_color = QColor("#888")
     
     def set_results(self, rows, columns, row_offset=0):
         """Replace the model contents; row_offset numbers rows across pages"""
@@ -129,11 +129,11 @@ class ResultModel(QAbstractTableModel):
         value = self.rows[index.row()][index.column()]
         if role == Qt.ItemDataRole.DisplayRole:
             return format_cell(value)[0]
-        # Distinguish NULL/BLOB markers from real text
+        # Distinguish NULL/BLOB markers from real text, in the theme's hint color
         if role == Qt.ItemDataRole.FontRole and format_cell(value)[1]:
             return self.placeholder_font
         if role == Qt.ItemDataRole.ForegroundRole and format_cell(value)[1]:
-            return self.placeholder_color
+            return QApplication.palette().color(QPalette.ColorRole.PlaceholderText)
         return None
     
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
@@ -232,9 +232,29 @@ class ExportWorker(QThread):
             self.error_occurred.emit(str(e))
 
 
+def contrast_ratio(color, background):
+    """WCAG contrast ratio between two opaque colors: 1 (none) to 21 (black on white)"""
+    def luminance(c):
+        def channel(value):
+            value /= 255
+            return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+        return 0.2126 * channel(c.red()) + 0.7152 * channel(c.green()) + 0.0722 * channel(c.blue())
+    lighter, darker = sorted((luminance(color), luminance(background)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def error_color(palette):
+    """A red that reads well on the theme: dark red on light themes, light red on dark ones"""
+    background = palette.color(QPalette.ColorRole.Window)
+    return max((QColor("#c0392b"), QColor("#ff7b72")),
+               key=lambda red: contrast_ratio(red, background))
+
+
 MAX_RECENT_FILES = 10
 MAX_QUERY_ROWS = 10000  # Cap on rows shown for a user-written query
-SAMPLE_DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test.db")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SAMPLE_DATABASE = os.path.join(APP_DIR, "test.db")
+ICON_PATH = os.path.join(APP_DIR, "icon.png")
 
 
 class SQLiteBrowser(QMainWindow):
@@ -256,6 +276,7 @@ class SQLiteBrowser(QMainWindow):
         self.structure = {"tables": [], "views": [], "indexes": []}
         self.table_items = {}  # Table/view name -> tree item
         self.foreign_keys = {}  # Column of the current table -> (table, column) it references
+        self.sized_columns = None  # Column names the grid's widths were last fitted to
         
         # Debounce typing so each keystroke doesn't start a query
         self.search_timer = QTimer(self)
@@ -494,12 +515,23 @@ class SQLiteBrowser(QMainWindow):
         QMessageBox.critical(self, "Export Error", f"Failed to export data:\n{error_message}")
     
     def refresh_database(self):
-        """Refresh the database structure"""
-        if self.db_path:
-            db_name = os.path.basename(self.db_path)
-            self.populate_tree()
-            self.load_schema()
-            self.update_status_bar("Database refreshed", db_name)
+        """Reread the structure and schema, and reload the rows on screen"""
+        if not self.db_path:
+            return
+        self.populate_tree()
+        self.load_schema()
+        if self.current_table in self.table_items:
+            # Pick up added or dropped columns, keeping the column filter if it still exists
+            column = self.column_combo.currentText()
+            self.update_column_combo()
+            self.updating_combo = True
+            self.column_combo.setCurrentText(column)
+            self.updating_combo = False
+            self.tree_widget.setCurrentItem(self.table_items[self.current_table])
+            self.load_table_data()  # Same search, sort and page
+        elif self.current_table:
+            self.clear_table()  # It was dropped
+        self.update_status_bar("Database refreshed", os.path.basename(self.db_path))
     
     def toggle_tree_visibility(self):
         """Toggle the visibility of the database tree"""
@@ -600,7 +632,7 @@ class SQLiteBrowser(QMainWindow):
         pagination_layout.addStretch()
         
         self.total_rows_label = QLabel("")
-        self.total_rows_label.setStyleSheet("font-weight: bold; color: #666;")
+        self.total_rows_label.setStyleSheet("font-weight: bold;")
         pagination_layout.addWidget(self.total_rows_label)
         
         layout.addLayout(pagination_layout)
@@ -666,8 +698,9 @@ class SQLiteBrowser(QMainWindow):
         self.tab_widget.addTab(query_widget, "Query")
     
     def set_query_status(self, message, is_error=False):
-        """Show a message beside the Run button"""
-        self.query_status.setStyleSheet("color: #c0392b;" if is_error else "color: #666;")
+        """Show a message beside the Run button, in red for errors"""
+        self.query_status.setStyleSheet(
+            f"color: {error_color(self.palette()).name()};" if is_error else "")
         self.query_status.setText(message)
     
     def run_or_cancel_query(self):
@@ -737,7 +770,7 @@ class SQLiteBrowser(QMainWindow):
         layout.setSpacing(6)
         
         self.detail_summary = QLabel("Select a cell to see its full contents")
-        self.detail_summary.setStyleSheet("font-weight: bold; color: #666;")
+        self.detail_summary.setStyleSheet("font-weight: bold;")
         layout.addWidget(self.detail_summary)
         
         self.detail_image = QLabel()
@@ -890,18 +923,13 @@ class SQLiteBrowser(QMainWindow):
             validate_database(db_path)
             
             self.db_path = os.path.abspath(db_path)
-            self.current_table = None
-            self.current_columns = []
-            self.foreign_keys = {}
-            self.request_id += 1  # Drop results still in flight for the old database
-            self.table_model.set_results([], [])
+            self.clear_table()  # Also drops results still in flight for the old database
             # Results from the previous database no longer apply
             self.query_request_id += 1
             if self.query_worker:
                 self.query_worker.cancel()
             self.query_model.set_results([], [])
             self.set_query_status("")
-            self.export_action.setEnabled(False)
             self.add_recent_file(self.db_path)
             db_name = os.path.basename(db_path)
             self.populate_tree()
@@ -913,6 +941,22 @@ class SQLiteBrowser(QMainWindow):
             QMessageBox.critical(self, "Error", f"Failed to open database:\n{str(e)}")
             return False
     
+    def clear_table(self):
+        """Show no table: empty grid, column list and page counts"""
+        self.current_table = None
+        self.current_columns = []
+        self.foreign_keys = {}
+        self.request_id += 1  # Drop results still in flight
+        self.table_model.set_results([], [])
+        self.updating_combo = True
+        self.column_combo.clear()
+        self.updating_combo = False
+        self.page_label.setText("Page 1")
+        self.total_rows_label.setText("")
+        self.prev_button.setEnabled(False)
+        self.next_button.setEnabled(False)
+        self.export_action.setEnabled(False)
+
     def populate_tree(self):
         """Populate tree widget with database structure"""
         if not self.db_path:
@@ -951,10 +995,12 @@ class SQLiteBrowser(QMainWindow):
                 for column in entry["columns"]:
                     is_pk = " (PK)" if column["pk"] else ""
                     is_nullable = " (NOT NULL)" if column["not_null"] else ""
+                    is_generated = " (GENERATED)" if column["generated"] else ""
                     is_fk = f" (FK → {column['fk'][0]}.{column['fk'][1]})" if column["fk"] else ""
-                    
+
                     column_item = QTreeWidgetItem(table_item)
-                    column_item.setText(0, f"{column['name']}: {column['type']}{is_pk}{is_nullable}{is_fk}")
+                    column_item.setText(0, f"{column['name']}: {column['type']}"
+                                           f"{is_pk}{is_nullable}{is_generated}{is_fk}")
                     column_item.setData(0, Qt.ItemDataRole.UserRole,
                                         {'type': 'column', 'table': entry["name"], 'name': column["name"]})
         
@@ -1070,6 +1116,8 @@ class SQLiteBrowser(QMainWindow):
         if not self.current_table or index >= len(self.table_model.columns):
             return
         column = self.table_model.columns[index]
+        if column not in self.current_columns:
+            return  # The query can't sort on a column the schema doesn't list; don't pretend
         if column == self.sort_column:
             self.sort_descending = not self.sort_descending
         else:
@@ -1081,7 +1129,12 @@ class SQLiteBrowser(QMainWindow):
     def populate_table(self, data, column_names):
         """Show a page of table data"""
         self.table_model.set_results(data, column_names, self.current_offset)
-        size_columns(self.table_view, column_names)
+        # Fit the columns when a different set is shown, but keep the widths
+        # the user chose while they page, sort and search
+        if column_names != self.sized_columns:
+            size_columns(self.table_view, column_names)
+            # An empty page has nothing to measure, so fit again once rows arrive
+            self.sized_columns = column_names if data else None
         
         # Show which column the query is sorted by
         header = self.table_view.horizontalHeader()
@@ -1178,14 +1231,49 @@ class SQLiteBrowser(QMainWindow):
         super().closeEvent(event)
 
 
-def main():
-    app = QApplication(sys.argv)
-    
-    # Set application properties
+# Platform themes the Qt bundled in pip's PyQt6 wheel can load: the plugins the
+# wheel ships, and the themes built into Qt itself
+BUNDLED_QT_THEMES = {"xdgdesktopportal", "flatpak", "snap", "gtk3", "gnome", "kde", "generic"}
+
+
+def qt_is_bundled():
+    """True when PyQt6 runs on the copy of Qt in its own wheel, as pip installs it"""
+    plugins = os.path.realpath(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath))
+    return plugins.startswith(os.path.realpath(os.path.dirname(PyQt6.__file__)) + os.sep)
+
+
+def follow_desktop_color_scheme():
+    """Let the Qt bundled with pip's PyQt6 follow the desktop's light/dark setting.
+
+    That Qt only has the theme plugins its wheel ships, so it can't load a
+    distro theme such as Omarchy's qtengine or qt6ct, and on desktops like
+    Hyprland it falls back to a theme that ignores dark mode. The XDG desktop
+    portal theme reads the setting instead. Must run before the QApplication
+    exists.
+    """
+    if (sys.platform.startswith("linux")
+            and os.environ.get("QT_QPA_PLATFORMTHEME", "") not in BUNDLED_QT_THEMES
+            and qt_is_bundled()):
+        os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
+
+
+def configure_app(app):
+    """Names for the settings file, and the identity the desktop knows the app by"""
     app.setApplicationName("OJDB Viewer")
     app.setApplicationVersion("1.0")
     app.setOrganizationName("OJDB Viewer")
-    
+    # Wayland compositors match windows to ojdb-viewer.desktop by this name,
+    # for its icon and window rules; without it the app id is "python3"
+    app.setDesktopFileName("ojdb-viewer")
+    if os.path.exists(ICON_PATH):
+        app.setWindowIcon(QIcon(ICON_PATH))
+
+
+def main():
+    follow_desktop_color_scheme()  # Must come before the QApplication
+    app = QApplication(sys.argv)
+    configure_app(app)
+
     window = SQLiteBrowser()
     window.show()
     

@@ -1,12 +1,16 @@
 import csv
 import os
 import sqlite3
+import sys
 
 import pytest
 
-from ojdb_core import (build_table_queries, build_where, connect_readonly, describe_value,
-                       export_csv, format_cell, hex_dump, quote_ident, read_structure,
-                       validate_database)
+from ojdb_core import (DISPLAY_TEXT_LIMIT, build_table_queries, build_where, connect_readonly,
+                       describe_value, export_csv, format_cell, hex_dump, quote_ident,
+                       read_structure, validate_database)
+
+needs_generated_columns = pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 31), reason="generated columns need SQLite 3.31")
 
 
 @pytest.fixture
@@ -141,6 +145,95 @@ def test_exact_match(db_path):
     assert run(db_path, query, params) == []
 
 
+def test_exact_match_keeps_surrounding_spaces(tmp_path):
+    # Following a foreign key to " pad" used to land on "pad"
+    path = str(tmp_path / "spaces.db")
+    make_db(path, "CREATE TABLE t (id TEXT PRIMARY KEY)", "INSERT INTO t VALUES (' pad'), ('pad')")
+    query, _, params = build_table_queries("t", ["id"], " pad", "id", exact=True)
+    assert run(path, query, params) == [(" pad",)]
+
+
+def make_db(path, *statements):
+    conn = sqlite3.connect(path)
+    for statement in statements:
+        conn.execute(statement)
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture
+def badly_encoded_db(tmp_path):
+    """One of its two names is Latin-1 bytes stored as TEXT"""
+    path = str(tmp_path / "latin1.db")
+    make_db(path, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+            "INSERT INTO t VALUES (1, 'tea'), (2, CAST(x'636166e9' AS TEXT))")
+    return path
+
+
+def test_text_that_is_not_utf8_does_not_hide_the_table(badly_encoded_db, tmp_path):
+    query, _, params = build_table_queries("t", ["id", "name"])
+    assert run(badly_encoded_db, query, params) == [(1, "tea"), (2, "caf\ufffd")]
+    out = tmp_path / "out.csv"
+    assert export_csv(badly_encoded_db, str(out), "t", ["id", "name"]) == 2
+    assert "caf\ufffd" in out.read_text(encoding="utf-8")
+
+
+def links_to(db_path, tmp_path):
+    """Other names for the database, where the platform allows links"""
+    paths = []
+    for make_link in (os.symlink, os.link):
+        path = str(tmp_path / f"{make_link.__name__}.csv")
+        try:
+            make_link(db_path, path)
+        except OSError:
+            continue
+        paths.append(path)
+    return paths
+
+
+def test_export_refuses_to_overwrite_the_open_database(db_path, tmp_path):
+    with open(db_path, "rb") as f:
+        before = f.read()
+    names = [db_path, os.path.join(os.path.dirname(db_path), ".", "test.db"),
+             db_path + "-wal", db_path + "-journal"]
+    for out in names + links_to(db_path, tmp_path):
+        with pytest.raises(ValueError):
+            export_csv(db_path, out, "order", COLUMNS)
+    with open(db_path, "rb") as f:
+        assert f.read() == before
+    assert not os.path.exists(db_path + "-wal")
+
+
+def test_failed_export_leaves_the_existing_file_alone(tmp_path):
+    path = str(tmp_path / "fails.db")
+    # abs() of the smallest integer overflows, so reading fails after some rows
+    make_db(path, "CREATE TABLE t (n INTEGER)",
+            "INSERT INTO t VALUES (1), (2), (-9223372036854775808)",
+            "CREATE VIEW v AS SELECT abs(n) AS n FROM t")
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    out = folder / "v.csv"
+    out.write_text("last week's export")
+    with pytest.raises(sqlite3.Error):
+        export_csv(path, str(out), "v", ["n"])
+    assert out.read_text() == "last week's export"
+    assert os.listdir(folder) == ["v.csv"]  # Nothing half-written left behind
+
+
+def test_export_replaces_an_existing_file(db_path, tmp_path):
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    out = folder / "out.csv"
+    out.write_text("old")
+    if sys.platform != "win32":
+        out.chmod(0o640)
+    assert export_csv(db_path, str(out), "order", COLUMNS) == 3
+    assert out.read_text(encoding="utf-8").startswith("id,my col")
+    assert os.listdir(folder) == ["out.csv"]
+    if sys.platform != "win32":
+        assert out.stat().st_mode & 0o777 == 0o640
+
+
 @pytest.fixture
 def relational_db(tmp_path):
     path = tmp_path / "rel.db"
@@ -209,3 +302,79 @@ def test_hex_dump_truncates():
     dump = hex_dump(b"\x00" * 5000, limit=32)
     assert dump.splitlines()[-1] == "... 4.9 KB more not shown"
     assert len(dump.splitlines()) == 3
+
+
+def test_format_cell_cuts_long_text_short():
+    # Laying out a huge string on every repaint made scrolling crawl
+    assert format_cell("x" * (DISPLAY_TEXT_LIMIT * 50)) == ("x" * DISPLAY_TEXT_LIMIT + "…", False)
+    at_limit = "y" * DISPLAY_TEXT_LIMIT
+    assert format_cell(at_limit) == (at_limit, False)
+
+
+def test_queries_cannot_create_other_files(db_path, tmp_path):
+    # mode=ro only covers the opened file; ATTACH and VACUUM INTO would write others
+    target = tmp_path / "created.db"
+    conn = connect_readonly(db_path)
+    try:
+        for sql in (f"ATTACH '{target}' AS other", f"VACUUM INTO '{target}'"):
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(sql)
+            assert not target.exists()
+        assert conn.execute('SELECT COUNT(*) FROM "order"').fetchone() == (3,)
+    finally:
+        conn.close()
+
+
+def test_foreign_keys_use_the_names_the_table_defines(tmp_path):
+    # SQLite matches names case-insensitively, so a reference can be spelled
+    # differently from the table and column it points at
+    path = tmp_path / "case.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE Customers (ID INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY,
+                             cust INTEGER REFERENCES customers(id),
+                             implicit INTEGER REFERENCES CUSTOMERS);
+    """)
+    conn.close()
+    orders = next(t for t in read_structure(str(path))["tables"] if t["name"] == "orders")
+    fks = {column["name"]: column["fk"] for column in orders["columns"]}
+    assert fks["cust"] == ("Customers", "ID")
+    assert fks["implicit"] == ("Customers", "ID")
+
+
+@needs_generated_columns
+def test_generated_columns_are_listed_searched_and_sorted(tmp_path):
+    path = tmp_path / "generated.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE line (id INTEGER PRIMARY KEY, price REAL, qty INTEGER,
+                           total REAL GENERATED ALWAYS AS (price * qty) VIRTUAL);
+        INSERT INTO line (price, qty) VALUES (1.0, 50), (100.0, 1), (5.0, 3);
+    """)
+    conn.commit()
+    conn.close()
+    columns = read_structure(str(path))["tables"][0]["columns"]
+    names = [column["name"] for column in columns]
+    assert names == ["id", "price", "qty", "total"]  # SELECT * returns total too
+    assert columns[3]["generated"] and not columns[2]["generated"]
+
+    query, _, _ = build_table_queries("line", names, order_by="total", descending=True)
+    assert [row[3] for row in run(str(path), query, [])] == [100.0, 50.0, 15.0]
+    # 15 only appears in the generated column
+    query, _, params = build_table_queries("line", names, search_text="15")
+    assert [row[0] for row in run(str(path), query, params)] == [3]
+
+
+def test_hidden_virtual_table_columns_are_left_out(tmp_path):
+    path = tmp_path / "fts.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE VIRTUAL TABLE docs USING fts5(title, body)")
+    except sqlite3.OperationalError:
+        pytest.skip("SQLite was built without FTS5")
+    finally:
+        conn.close()
+    tables = {table["name"]: table for table in read_structure(str(path))["tables"]}
+    # SELECT * leaves out FTS5's hidden "docs" and "rank" columns, so the viewer must too
+    assert [column["name"] for column in tables["docs"]["columns"]] == ["title", "body"]
