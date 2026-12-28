@@ -11,6 +11,7 @@ import sqlite3
 import string
 import uuid
 from urllib.parse import quote
+from typing import NamedTuple
 
 
 def quote_ident(name):
@@ -68,8 +69,8 @@ def escape_like(text):
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def build_where(columns, search_text, selected_column=None, exact=False):
-    """Build the WHERE clause for a search.
+def _search_condition(columns, search_text, selected_column, exact):
+    """Build the text search expression without a WHERE keyword.
 
     columns is every column name in the table; selected_column limits the
     search to one of them. exact matches the whole value instead of a
@@ -96,17 +97,35 @@ def build_where(columns, search_text, selected_column=None, exact=False):
         conditions = [f"CAST({quote_ident(col)} AS TEXT) LIKE ? ESCAPE '\\'"
                       for col in search_columns]
         pattern = f"%{escape_like(search_text)}%"
-    return " WHERE " + " OR ".join(conditions), [pattern] * len(search_columns)
+    return " OR ".join(conditions), [pattern] * len(search_columns)
+
+
+def build_where(columns, search_text, selected_column=None, exact=False, key_filter=()):
+    """Combine the text search with all (parent column, raw value) comparisons."""
+    conditions, params = [], []
+    for column, value in key_filter:
+        if column not in columns:
+            # Never drop part of a key if a column disappeared on refresh.
+            return " WHERE 0", []
+        # Use the parent column's affinity and collation for the raw child value.
+        conditions.append(f"{quote_ident(column)} = ?")
+        params.append(value)
+    search, patterns = _search_condition(columns, search_text, selected_column, exact)
+    if search:
+        conditions.append(f"({search})" if conditions else search)
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    return where, params + patterns
 
 
 def build_table_queries(table, columns, search_text="", selected_column=None,
                         order_by=None, descending=False, limit=100, offset=0,
-                        exact=False):
+                        exact=False, key_filter=()):
     """Return (data_query, count_query, params) for one page of a table.
 
-    limit=None returns every matching row.
+    limit=None returns every matching row. key_filter is a sequence of
+    (parent column, raw child value) pairs that also have to match.
     """
-    where, params = build_where(columns, search_text, selected_column, exact)
+    where, params = build_where(columns, search_text, selected_column, exact, key_filter)
     base = f"FROM {quote_ident(table)}{where}"
 
     data_query = f"SELECT * {base}"
@@ -170,53 +189,123 @@ def is_database_file(db_path, path):
     return False
 
 
-def export_csv(db_path, out_path, table, columns, search_text="",
-               selected_column=None, order_by=None, descending=False, exact=False):
-    """Write every row matching the current view to out_path; returns row count.
-
-    out_path is only replaced once every row is written, so a failed export
-    leaves an existing file as it was.
-    """
+def refuse_database_target(db_path, out_path):
+    """Raise if an export to out_path would overwrite the database"""
     if is_database_file(db_path, out_path):
         raise ValueError("That is the database being viewed. Choose another file name.")
 
-    query, _, params = build_table_queries(
-        table, columns, search_text, selected_column, order_by, descending, limit=None,
-        exact=exact)
 
+def _check_cancelled(is_cancelled):
+    """Report cancellation the same way as SQLite's progress handler."""
+    if is_cancelled is not None and is_cancelled():
+        raise sqlite3.OperationalError("interrupted")
+
+
+def write_csv(db_path, out_path, column_names, rows, is_cancelled=None):
+    """Write rows, read from db_path, to out_path; returns row count.
+
+    A failed or cancelled export leaves an existing file as it was.
+    If is_cancelled returns True, raise sqlite3.OperationalError.
+    """
+    refuse_database_target(db_path, out_path)
+    _check_cancelled(is_cancelled)
     out_path = os.path.realpath(out_path)  # Write through a symlink, don't replace it
     partial_path = f"{out_path}.{uuid.uuid4().hex[:8]}.part"
-    conn = connect_readonly(db_path)
     try:
-        cursor = conn.execute(query, params)
         with open(partial_path, "x", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow([description[0] for description in cursor.description])
+            writer.writerow(column_names)
             row_count = 0
-            # Stream in chunks so large tables aren't held in memory
-            while True:
-                rows = cursor.fetchmany(1000)
-                if not rows:
-                    break
-                writer.writerows([csv_value(v) for v in row] for row in rows)
-                row_count += len(rows)
+            for row in rows:
+                _check_cancelled(is_cancelled)
+                writer.writerow([csv_value(v) for v in row])
+                row_count += 1
         if os.path.exists(out_path):
             shutil.copymode(out_path, partial_path)
+        _check_cancelled(is_cancelled)
         os.replace(partial_path, out_path)
         return row_count
     finally:
-        conn.close()
         if os.path.exists(partial_path):
             os.remove(partial_path)
+
+
+def export_query_csv(db_path, out_path, sql, params=(), is_cancelled=None):
+    """Run a query and write every row it returns to out_path; returns row count.
+
+    is_cancelled is checked during both SQL execution and CSV writing.
+    If it returns True, raise sqlite3.OperationalError.
+    """
+    refuse_database_target(db_path, out_path)  # Before running what may be a slow query
+    _check_cancelled(is_cancelled)
+    conn = connect_readonly(db_path)
+    try:
+        if is_cancelled is not None:
+            conn.set_progress_handler(is_cancelled, 10000)
+        cursor = conn.execute(sql, params)
+        column_names = [description[0] for description in cursor.description]
+        # The cursor streams, so large results aren't held in memory
+        return write_csv(db_path, out_path, column_names, cursor, is_cancelled=is_cancelled)
+    finally:
+        conn.close()
+
+
+def export_csv(db_path, out_path, table, columns, search_text="",
+               selected_column=None, order_by=None, descending=False, exact=False,
+               key_filter=()):
+    """Write every row matching the current view to out_path; returns row count"""
+    query, _, params = build_table_queries(
+        table, columns, search_text, selected_column, order_by, descending, limit=None,
+        key_filter=key_filter,
+        exact=exact)
+    return export_query_csv(db_path, out_path, query, params)
+
+
+class ForeignKey(NamedTuple):
+    """One SQLite constraint, with child and parent names paired in seq order."""
+    id: int
+    columns: tuple[str, ...]
+    table: str
+    targets: tuple[str, ...]
+
+
+def _add_foreign_keys(conn, table, tables_by_key):
+    """Attach each complete constraint to every participating child column."""
+    sources = {name_key(col["name"]): col for col in table["columns"]}
+    groups = {}
+    for row in conn.execute(f"PRAGMA foreign_key_list({quote_ident(table['name'])})"):
+        groups.setdefault(row[0], []).append(row)
+
+    for constraint_id, rows in groups.items():
+        rows.sort(key=lambda row: row[1])  # seq within this constraint
+        target = tables_by_key.get(name_key(rows[0][2]))
+        if not target:
+            continue
+        children = [sources.get(name_key(row[3])) for row in rows]
+        if all(row[4] is None for row in rows):
+            # REFERENCES parent follows PRIMARY KEY order, not table order.
+            parents = sorted((col for col in target["columns"] if col["pk"]),
+                             key=lambda col: col["pk_order"])
+        else:
+            by_name = {name_key(col["name"]): col for col in target["columns"]}
+            parents = [by_name.get(name_key(row[4])) for row in rows if row[4] is not None]
+        if len(parents) != len(rows) or None in parents or None in children:
+            continue  # An unresolved constraint must never become a partial lookup.
+        fk = ForeignKey(constraint_id, tuple(col["name"] for col in children),
+                        target["name"], tuple(col["name"] for col in parents))
+        for col in children:
+            col["references"].append(fk)
+            if len(children) == 1:
+                col["fk"] = (fk.table, fk.targets[0])
 
 
 def read_structure(db_path):
     """Describe the tables, views and indexes in a database.
 
     Returns {"tables": [...], "views": [...], "indexes": [...]}. Tables and
-    views carry their columns, generated ones included; table columns that
-    are foreign keys carry "fk": (referenced_table, referenced_column), named
-    as the referenced table defines them.
+    views carry their columns, generated ones included. Each column lists
+    complete ForeignKey objects in "references". Single-column keys also
+    retain "fk": (referenced_table, referenced_column).
     """
     conn = connect_readonly(db_path)
     try:
@@ -235,32 +324,15 @@ def read_structure(db_path):
                 info = [row + (0,) for row in
                         conn.execute(f"PRAGMA table_info({quote_ident(name)})")]
             return [{"name": col[1], "type": col[2], "not_null": bool(col[3]),
-                     "pk": bool(col[5]), "generated": col[6] in (2, 3), "fk": None}
+                     "pk": bool(col[5]), "pk_order": col[5], "generated": col[6] in (2, 3),
+                     "fk": None, "references": []}
                     for col in info if col[6] != 1]
 
         tables = [{"name": name, "columns": columns_of(name)} for name, _ in names("table")]
         tables_by_key = {name_key(table["name"]): table for table in tables}
 
         for table in tables:
-            by_name = {col["name"]: col for col in table["columns"]}
-            for fk in conn.execute(
-                    f"PRAGMA foreign_key_list({quote_ident(table['name'])})").fetchall():
-                ref_table, from_column, to_column = fk[2], fk[3], fk[4]
-                # The reference is spelled as written, which can differ in
-                # case from the table it points at; use that table's names
-                target = tables_by_key.get(name_key(ref_table))
-                if target:
-                    ref_table = target["name"]
-                    if to_column is None:
-                        # "REFERENCES other" without a column means other's primary key
-                        pk_columns = [col["name"] for col in target["columns"] if col["pk"]]
-                        to_column = pk_columns[0] if len(pk_columns) == 1 else None
-                    else:
-                        to_column = next((col["name"] for col in target["columns"]
-                                          if name_key(col["name"]) == name_key(to_column)),
-                                         to_column)
-                if from_column in by_name and to_column:
-                    by_name[from_column]["fk"] = (ref_table, to_column)
+            _add_foreign_keys(conn, table, tables_by_key)
 
         views = []
         for name, _ in names("view"):

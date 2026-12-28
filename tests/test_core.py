@@ -1,13 +1,14 @@
 import csv
 import os
+import shutil
 import sqlite3
 import sys
 
 import pytest
 
 from ojdb_core import (DISPLAY_TEXT_LIMIT, build_table_queries, build_where, connect_readonly,
-                       describe_value, export_csv, format_cell, hex_dump, quote_ident,
-                       read_structure, validate_database)
+                       describe_value, export_csv, export_query_csv, format_cell, hex_dump,
+                       quote_ident, read_structure, validate_database, write_csv)
 
 needs_generated_columns = pytest.mark.skipif(
     sqlite3.sqlite_version_info < (3, 31), reason="generated columns need SQLite 3.31")
@@ -234,6 +235,58 @@ def test_export_replaces_an_existing_file(db_path, tmp_path):
         assert out.stat().st_mode & 0o777 == 0o640
 
 
+def test_export_query_csv(db_path, tmp_path):
+    out = tmp_path / "out.csv"
+    sql = 'SELECT qty, qty, data AS "a,b" FROM "order" ORDER BY qty'
+    assert export_query_csv(db_path, str(out), sql) == 3
+    with open(out, newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert rows == [["qty", "qty", "a,b"], ["9", "9", ""], ["10", "10", "0x0001"], ["123", "123", ""]]
+
+
+def test_write_csv_refuses_the_database(db_path):
+    with pytest.raises(ValueError):
+        write_csv(db_path, db_path, ["a"], [(1,)])
+    validate_database(db_path)
+
+
+def test_cancel_query_export_before_replace(db_path, tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    out.write_bytes(b"original")
+    cancelled = False
+    copymode = shutil.copymode
+
+    def cancel_after_close(src, dst):
+        nonlocal cancelled
+        copymode(src, dst)
+        cancelled = True
+
+    # Even a header-only export can be cancelled after the file has closed.
+    monkeypatch.setattr(shutil, "copymode", cancel_after_close)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        export_query_csv(db_path, str(out), "SELECT 1 WHERE 0", is_cancelled=lambda: cancelled)
+    assert out.read_bytes() == b"original"
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_export_query_csv_can_be_cancelled(db_path, tmp_path):
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    out = folder / "out.csv"
+    out.write_text("old")
+    checks = []
+
+    def is_cancelled():
+        checks.append(1)
+        return len(checks) > 5
+
+    endless = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r"
+    with pytest.raises(sqlite3.OperationalError):
+        export_query_csv(db_path, str(out), endless, is_cancelled=is_cancelled)
+    assert out.read_text() == "old"
+    assert os.listdir(folder) == ["out.csv"]
+
+
 @pytest.fixture
 def relational_db(tmp_path):
     path = tmp_path / "rel.db"
@@ -323,6 +376,65 @@ def test_queries_cannot_create_other_files(db_path, tmp_path):
         assert conn.execute('SELECT COUNT(*) FROM "order"').fetchone() == (3,)
     finally:
         conn.close()
+
+
+def test_missing_key_column_does_not_broaden_results(db_path):
+    key = (("qty", 10), ("dropped", "dropped"))
+    query, count, params = build_table_queries("order", COLUMNS, key_filter=key)
+    assert run(db_path, query, params) == []
+    assert run(db_path, count, params) == [(0,)]
+
+
+def test_composite_foreign_keys_are_grouped_and_ordered(tmp_path):
+    path = tmp_path / "keys.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE Parent (N INTEGER, Code TEXT, PRIMARY KEY(Code, N));
+        CREATE TABLE child (a, b, c,
+            FOREIGN KEY (b, a) REFERENCES parent(n, CODE),
+            FOREIGN KEY (a, c) REFERENCES PARENT);
+        CREATE TABLE broken (a, b,
+            FOREIGN KEY (a) REFERENCES Parent,
+            FOREIGN KEY (a, b) REFERENCES Parent(Code, missing),
+            FOREIGN KEY (a, b) REFERENCES missing(Code, N));
+    """)
+    conn.close()
+    tables = {t["name"]: t for t in read_structure(str(path))["tables"]}
+    a, b, c = tables["child"]["columns"]
+    assert len(a["references"]) == 2
+    assert len({fk.id for fk in a["references"]}) == 2
+    assert set(a["references"]) == {*b["references"], *c["references"]}
+    assert {(fk.columns, fk.table, fk.targets) for fk in a["references"]} == {
+        (("b", "a"), "Parent", ("N", "Code")),
+        (("a", "c"), "Parent", ("Code", "N")),
+    }
+    assert all(not col["references"] for col in tables["broken"]["columns"])
+
+
+def test_key_filter_uses_native_values_for_pages_counts_and_export(tmp_path):
+    path = str(tmp_path / "typed.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE p ("a""b" TEXT COLLATE NOCASE, "order" BLOB, note TEXT);
+        INSERT INTO p VALUES (' X ', X'FF', 'a'), (' x ', X'FF', 'b'),
+                             (' x ', X'00', 'a'), ('x', X'FF', 'b');
+    """)
+    conn.close()
+    columns = ['a"b', "order", "note"]
+    key = (('a"b', " x "), ("order", b"\xff"))
+    options = dict(order_by="note", descending=True, key_filter=key)
+    query, count, params = build_table_queries("p", columns, limit=1, offset=1, **options)
+    assert params == [" x ", b"\xff"]
+    assert run(path, query, params) == [(" X ", b"\xff", "a")]
+    assert run(path, count, params) == [(2,)]
+    out = tmp_path / "keys.csv"
+    assert export_csv(path, str(out), "p", columns, **options) == 2
+    with out.open(newline="", encoding="utf-8") as f:
+        assert list(csv.reader(f)) == [columns, [" x ", "0xff", "b"], [" X ", "0xff", "a"]]
+    # A match in the last OR term must not bypass the key.
+    query, count, params = build_table_queries("p", columns, "b", **options)
+    assert run(path, query, params) == [(" x ", b"\xff", "b")]
+    assert run(path, count, params) == [(1,)]
 
 
 def test_foreign_keys_use_the_names_the_table_defines(tmp_path):

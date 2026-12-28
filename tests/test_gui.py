@@ -1,6 +1,7 @@
 import csv
 import os
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -9,6 +10,7 @@ pytest.importorskip("PyQt6.QtWidgets")
 
 from PyQt6.QtCore import QMimeData, QPointF, QSettings, Qt, QUrl
 from PyQt6.QtGui import QColor, QDropEvent, QPalette
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 import sqlite_browser as sb
@@ -235,6 +237,142 @@ def test_query_tab(app, window, db_path, tmp_path):
     assert not copy.exists()
 
 
+def choose_file(monkeypatch, path):
+    """Answer the save dialog with path; returns the names it suggested"""
+    suggested = []
+
+    def answer(parent, title, default, *args):
+        suggested.append(os.path.basename(default))
+        return str(path), ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(answer))
+    return suggested
+
+
+def click(button):
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+
+def test_export_query_results(app, window, db_path, tmp_path, errors, monkeypatch):
+    out = tmp_path / "out.csv"
+    suggested = choose_file(monkeypatch, out)
+    open_table(app, window, db_path)
+    window.tab_widget.setCurrentIndex(1)
+    app.processEvents()
+    assert not window.export_query_button.isEnabled() and not window.export_action.isEnabled()
+
+    run_query(app, window, 'SELECT id, data FROM "order" WHERE id <= 2')
+    assert window.export_query_button.isEnabled() and window.export_action.isEnabled()
+    # What's exported is what's shown, not what has been typed since
+    window.query_input.setPlainText("SELECT 'something else'")
+    click(window.export_query_button)
+    pump(app, lambda: "Exported 2 rows" in window.status_bar.currentMessage())
+    assert suggested == ["query.csv"]
+    with open(out, newline="", encoding="utf-8") as f:
+        assert list(csv.reader(f)) == [["id", "data"], ["1", ""], ["2", "0x0102"]]
+    assert window.export_query_button.isEnabled()
+
+    # Results of the last database can't be exported from the next one
+    assert window.load_database(SAMPLE_DB)
+    assert not window.export_query_button.isEnabled() and not window.export_action.isEnabled()
+    assert not errors
+
+
+def test_export_action_follows_the_tab_in_front(app, window, db_path, tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    suggested = choose_file(monkeypatch, out)
+    open_table(app, window, db_path)
+    run_query(app, window, "SELECT 1 AS one")
+    window.export_action.trigger()
+    pump(app, lambda: "Exported 250 rows" in window.status_bar.currentMessage())
+    window.tab_widget.setCurrentIndex(1)
+    window.export_action.trigger()
+    pump(app, lambda: "Exported 1 rows" in window.status_bar.currentMessage())
+    assert suggested == ["order.csv", "query.csv"]
+    assert out.read_text().split() == ["one", "1"]
+
+
+def test_export_writes_rows_past_the_query_cap(app, window, db_path, tmp_path, errors, monkeypatch):
+    monkeypatch.setattr(sb, "MAX_QUERY_ROWS", 100)
+    out = tmp_path / "out.csv"
+    choose_file(monkeypatch, out)
+    assert window.load_database(db_path)
+    window.tab_widget.setCurrentIndex(1)
+    assert "first 100 rows" in run_query(app, window, 'SELECT id FROM "order" ORDER BY id')
+    click(window.export_query_button)
+    pump(app, lambda: "Exported 250 rows" in window.status_bar.currentMessage())
+    assert out.read_text().split()[-1] == "250"
+    assert not errors
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_query_export_cancelled_before_start(db_path, tmp_path, truncated):
+    out = tmp_path / "out.csv"
+    worker = sb.QueryExportWorker(db_path, str(out), "SELECT 1 AS id", ["id"], [(1,)], truncated)
+    worker.cancel()
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        worker.export()
+    assert not out.exists()
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_cancel_cached_query_export(app, window, db_path, tmp_path, errors, monkeypatch):
+    out = tmp_path / "out.csv"
+    out.write_bytes(b"original")
+    choose_file(monkeypatch, out)
+    assert window.load_database(db_path)
+    window.tab_widget.setCurrentIndex(1)
+    run_query(app, window, "SELECT 1 UNION ALL SELECT 2")
+
+    # Hold the first row until the UI has requested cancellation.
+    writing = threading.Event()
+    resume = threading.Event()
+    values = []
+
+    def pause_write(value):
+        values.append(value)
+        writing.set()
+        assert resume.wait(10)
+        return value
+
+    monkeypatch.setattr("ojdb_core.csv_value", pause_write)
+    click(window.export_query_button)
+    try:
+        assert writing.wait(10)
+        click(window.export_query_button)
+    finally:
+        resume.set()
+    pump(app, lambda: not window.workers)
+    assert values == [1]
+    assert "Export cancelled" in window.status_bar.currentMessage()
+    assert window.export_action.isEnabled() and window.export_query_button.isEnabled()
+    assert out.read_bytes() == b"original"
+    assert not list(tmp_path.glob("*.part"))
+    assert not errors
+
+
+def test_endless_query_export_can_be_cancelled(app, window, db_path, tmp_path, errors, monkeypatch):
+    monkeypatch.setattr(sb, "MAX_QUERY_ROWS", 100)
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    choose_file(monkeypatch, folder / "out.csv")
+    assert window.load_database(db_path)
+    window.tab_widget.setCurrentIndex(1)
+    run_query(app, window,
+              "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r")
+    click(window.export_query_button)
+    assert window.export_query_button.text() == "Cancel Export"
+    assert not window.export_action.isEnabled()
+    pump(app, lambda: os.listdir(folder))  # It has started writing
+
+    click(window.export_query_button)
+    pump(app, lambda: "Export cancelled" in window.status_bar.currentMessage())
+    pump(app, lambda: not window.workers)
+    assert os.listdir(folder) == []
+    assert window.export_query_button.text() == "Export..." and window.export_query_button.isEnabled()
+    assert not errors
+
+
 def test_runaway_query_can_be_cancelled(app, window, db_path):
     window.load_database(db_path)
     window.query_input.setPlainText(
@@ -387,6 +525,87 @@ def test_long_text_is_cut_short_in_the_grid_only(app, window, tmp_path):
     assert app.clipboard().text() == "1\t" + body
     window.open_details(window.table_view, index)
     assert window.detail_text.toPlainText() == body
+
+
+@pytest.mark.parametrize("target", ["parent(code, n)", "PARENT"])
+def test_follow_composite_key(app, window, tmp_path, errors, monkeypatch, target):
+    path = make_db(tmp_path / "composite.db", f"""
+        CREATE TABLE Parent (N INTEGER, Code TEXT, PRIMARY KEY(Code, N));
+        CREATE TABLE child (num, tag, FOREIGN KEY(tag, num) REFERENCES {target});
+        INSERT INTO Parent VALUES (1, 'x'), (2, 'x'), (2, 'y');
+        INSERT INTO child VALUES (2, 'x'), (NULL, 'x'), (2, NULL);
+    """)
+    assert window.load_database(path)
+    window.select_table("child")
+    model, view = window.table_model, window.table_view
+    pump(app, lambda: not window.workers)
+    assert all("FK → Parent(Code, N)" in label for label in tree_labels(window.table_items["child"]))
+    valid = model.rows.index((2, "x"))
+    for col in (0, 1):
+        ref = window.reference_for(view, model.index(valid, col))
+        assert ref == ("Parent", ("Code", "N"), ("x", 2))
+        for row, values in enumerate(model.rows):
+            if None in values:
+                assert window.reference_for(view, model.index(row, col)) is None
+    assert window.reference_for(window.query_view, model.index(0, 0)) is None
+    window.follow_reference(*ref)
+    pump(app, lambda: not window.workers)
+    assert model.rows == [(2, "x")]
+    assert window.total_rows_label.text() == "Total: 1 rows"
+    assert not window.next_button.isEnabled()
+    assert window.key_label.isVisible() and "Code = 'x' AND N = 2" in window.key_label.text()
+    window.header_clicked(1)
+    window.rows_spinbox.setValue(10)
+    window.refresh_database()
+    pump(app, lambda: not window.workers)
+    assert model.rows == [(2, "x")]
+
+    out = tmp_path / "parent.csv"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
+    window.export_data()
+    pump(app, lambda: not window.workers)
+    with out.open(newline="", encoding="utf-8") as f:
+        assert list(csv.reader(f)) == [["N", "Code"], ["2", "x"]]
+
+    window.search_input.setText("y")
+    window.apply_filter()
+    pump(app, lambda: not window.workers)
+    assert model.rows == []
+    window.clear_filter_button.click()
+    pump(app, lambda: not window.workers)
+    assert len(model.rows) == 3 and not window.key_label.isVisible()
+    window.follow_reference(*ref)
+    window.select_table("child")
+    pump(app, lambda: not window.workers)
+    assert len(model.rows) == 3 and not window.key_label.isVisible()
+    assert not errors
+
+
+@pytest.mark.parametrize("number", [1, 2])
+def test_composite_menu_offers_each_constraint(app, window, tmp_path, monkeypatch, errors, number):
+    path = make_db(tmp_path / "shared.db", """
+        CREATE TABLE p (x, y, PRIMARY KEY(x, y));
+        CREATE TABLE c (x, a, b, FOREIGN KEY(x, a) REFERENCES p,
+                                 FOREIGN KEY(x, b) REFERENCES p);
+        INSERT INTO p VALUES ('', 1), ('', 2), ('x', 2);
+        INSERT INTO c VALUES ('', 1, 2);
+    """)
+    assert window.load_database(path)
+    window.select_table("c")
+    pump(app, lambda: not window.workers)
+
+    def choose(menu, pos):
+        actions = [a for a in menu.actions() if "Go to" in a.text()]
+        assert len(actions) == 2
+        assert all("x =" in a.text() for a in actions)
+        next(a for a in actions if f"y = {number}" in a.text()).trigger()
+
+    monkeypatch.setattr(sb.QMenu, "exec", choose)
+    view = window.table_view
+    window.show_cell_menu(view, view.visualRect(window.table_model.index(0, 0)).center())
+    pump(app, lambda: not window.workers)
+    assert window.table_model.rows == [("", number)]
+    assert not errors
 
 
 def test_follow_foreign_key_spelled_in_another_case(app, window, tmp_path, errors):

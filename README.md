@@ -13,7 +13,7 @@ A Python Qt6 application for browsing and exploring SQLite database files.
 - **Drag and drop** - Drop a database file onto the window to open it
 - **SQL query tab** - Run your own read-only SQL and browse the results
 - **Copy to clipboard** - Ctrl+C copies the selected rows or cells as tab-separated text
-- **CSV export** - Export the current table view, with filter and sort applied, to CSV
+- **CSV export** - Export the current table view, with filter and sort applied, or query results to CSV
 - **Recent files** - Reopen databases from File → Open Recent; window layout is remembered between sessions
 - **Schema viewer** - View the complete database schema (CREATE statements)
 - **Threaded operations** - Non-blocking database operations for better UI responsiveness
@@ -62,6 +62,7 @@ python sqlite_browser.py
 - Double-click a cell, or press Ctrl+D, to open the Cell Details pane: full text, pretty-printed JSON, or a hex dump with a preview for image BLOBs
 - Very long text is cut short in the table (after 1,000 characters) so scrolling stays fast; Cell Details and copying always use the whole value
 - Right-click a value in a foreign key column and choose "Go to ..." to jump to the row it references
+- For a composite key, right-click any part to follow the full key. The key appears above the grid. Search narrows those results further, and Clear removes both filters.
 - Foreign key columns are marked `(FK → table.column)` in the tree
 - Navigate through large datasets using the Previous/Next pagination buttons
 - Adjust rows per page using the spinner control
@@ -72,9 +73,10 @@ python sqlite_browser.py
 - `ATTACH` and `VACUUM INTO` are refused as well, so a query can't create or write any other file either
 - Results are capped at 10,000 rows; add a `LIMIT` or `WHERE` to narrow them
 - While a query is running the Run button becomes Cancel
+- Click Export... (or press Ctrl+E) to save the results to a CSV file. If they were capped, the query is run again to save every row; the button cancels a long export
 
 ### Exporting Data
-- Tools → Export Data (Ctrl+E) writes every row of the current view to a CSV file, not just the visible page
+- Tools → Export Data (Ctrl+E) writes every row of the current view to a CSV file, not just the visible page. On the Query tab it exports the query results instead
 - The active search filter and sort order are applied to the export
 - NULL values are written as empty fields and BLOBs as `0x` hex strings
 - An existing file is only replaced once the export has finished, and the open database can't be chosen as the target
