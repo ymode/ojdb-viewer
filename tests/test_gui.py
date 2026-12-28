@@ -1,6 +1,7 @@
 import csv
 import os
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -301,6 +302,52 @@ def test_export_writes_rows_past_the_query_cap(app, window, db_path, tmp_path, e
     click(window.export_query_button)
     pump(app, lambda: "Exported 250 rows" in window.status_bar.currentMessage())
     assert out.read_text().split()[-1] == "250"
+    assert not errors
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_query_export_cancelled_before_start(db_path, tmp_path, truncated):
+    out = tmp_path / "out.csv"
+    worker = sb.QueryExportWorker(db_path, str(out), "SELECT 1 AS id", ["id"], [(1,)], truncated)
+    worker.cancel()
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        worker.export()
+    assert not out.exists()
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_cancel_cached_query_export(app, window, db_path, tmp_path, errors, monkeypatch):
+    out = tmp_path / "out.csv"
+    out.write_bytes(b"original")
+    choose_file(monkeypatch, out)
+    assert window.load_database(db_path)
+    window.tab_widget.setCurrentIndex(1)
+    run_query(app, window, "SELECT 1 UNION ALL SELECT 2")
+
+    # Hold the first row until the UI has requested cancellation.
+    writing = threading.Event()
+    resume = threading.Event()
+    values = []
+
+    def pause_write(value):
+        values.append(value)
+        writing.set()
+        assert resume.wait(10)
+        return value
+
+    monkeypatch.setattr("ojdb_core.csv_value", pause_write)
+    click(window.export_query_button)
+    try:
+        assert writing.wait(10)
+        click(window.export_query_button)
+    finally:
+        resume.set()
+    pump(app, lambda: not window.workers)
+    assert values == [1]
+    assert "Export cancelled" in window.status_bar.currentMessage()
+    assert window.export_action.isEnabled() and window.export_query_button.isEnabled()
+    assert out.read_bytes() == b"original"
+    assert not list(tmp_path.glob("*.part"))
     assert not errors
 
 

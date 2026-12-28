@@ -258,7 +258,8 @@ class QueryExportWorker(ExportWorker):
         if self.truncated:
             return export_query_csv(self.db_path, self.out_path, self.sql,
                                     is_cancelled=self.cancelled.is_set)
-        return write_csv(self.db_path, self.out_path, self.column_names, self.rows)
+        return write_csv(self.db_path, self.out_path, self.column_names, self.rows,
+                         is_cancelled=self.cancelled.is_set)
 
 
 def contrast_ratio(color, background):

@@ -1,5 +1,6 @@
 import csv
 import os
+import shutil
 import sqlite3
 import sys
 
@@ -247,6 +248,25 @@ def test_write_csv_refuses_the_database(db_path):
     with pytest.raises(ValueError):
         write_csv(db_path, db_path, ["a"], [(1,)])
     validate_database(db_path)
+
+
+def test_cancel_query_export_before_replace(db_path, tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    out.write_bytes(b"original")
+    cancelled = False
+    copymode = shutil.copymode
+
+    def cancel_after_close(src, dst):
+        nonlocal cancelled
+        copymode(src, dst)
+        cancelled = True
+
+    # Even a header-only export can be cancelled after the file has closed.
+    monkeypatch.setattr(shutil, "copymode", cancel_after_close)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        export_query_csv(db_path, str(out), "SELECT 1 WHERE 0", is_cancelled=lambda: cancelled)
+    assert out.read_bytes() == b"original"
+    assert not list(tmp_path.glob("*.part"))
 
 
 def test_export_query_csv_can_be_cancelled(db_path, tmp_path):

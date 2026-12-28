@@ -176,13 +176,20 @@ def refuse_database_target(db_path, out_path):
         raise ValueError("That is the database being viewed. Choose another file name.")
 
 
-def write_csv(db_path, out_path, column_names, rows):
+def _check_cancelled(is_cancelled):
+    """Report cancellation the same way as SQLite's progress handler."""
+    if is_cancelled is not None and is_cancelled():
+        raise sqlite3.OperationalError("interrupted")
+
+
+def write_csv(db_path, out_path, column_names, rows, is_cancelled=None):
     """Write rows, read from db_path, to out_path; returns row count.
 
-    out_path is only replaced once every row is written, so a failed export
-    leaves an existing file as it was.
+    A failed or cancelled export leaves an existing file as it was.
+    If is_cancelled returns True, raise sqlite3.OperationalError.
     """
     refuse_database_target(db_path, out_path)
+    _check_cancelled(is_cancelled)
     out_path = os.path.realpath(out_path)  # Write through a symlink, don't replace it
     partial_path = f"{out_path}.{uuid.uuid4().hex[:8]}.part"
     try:
@@ -191,10 +198,12 @@ def write_csv(db_path, out_path, column_names, rows):
             writer.writerow(column_names)
             row_count = 0
             for row in rows:
+                _check_cancelled(is_cancelled)
                 writer.writerow([csv_value(v) for v in row])
                 row_count += 1
         if os.path.exists(out_path):
             shutil.copymode(out_path, partial_path)
+        _check_cancelled(is_cancelled)
         os.replace(partial_path, out_path)
         return row_count
     finally:
@@ -205,18 +214,19 @@ def write_csv(db_path, out_path, column_names, rows):
 def export_query_csv(db_path, out_path, sql, params=(), is_cancelled=None):
     """Run a query and write every row it returns to out_path; returns row count.
 
-    is_cancelled is called every so often while the query runs, and stops it
-    with an sqlite3.OperationalError once it returns True.
+    is_cancelled is checked during both SQL execution and CSV writing.
+    If it returns True, raise sqlite3.OperationalError.
     """
     refuse_database_target(db_path, out_path)  # Before running what may be a slow query
+    _check_cancelled(is_cancelled)
     conn = connect_readonly(db_path)
     try:
-        if is_cancelled:
+        if is_cancelled is not None:
             conn.set_progress_handler(is_cancelled, 10000)
         cursor = conn.execute(sql, params)
         column_names = [description[0] for description in cursor.description]
         # The cursor streams, so large results aren't held in memory
-        return write_csv(db_path, out_path, column_names, cursor)
+        return write_csv(db_path, out_path, column_names, cursor, is_cancelled=is_cancelled)
     finally:
         conn.close()
 
