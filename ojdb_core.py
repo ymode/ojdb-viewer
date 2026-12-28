@@ -6,8 +6,10 @@ Database access and query building, kept free of Qt so it can be tested.
 import csv
 import json
 import os
+import shutil
 import sqlite3
 import string
+import uuid
 from urllib.parse import quote
 
 
@@ -29,6 +31,15 @@ def _deny_attach(action, *args):
     return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK
 
 
+def decode_text(data):
+    """Decode a TEXT value, marking bytes that aren't valid UTF-8 with U+FFFD.
+
+    SQLite doesn't check the encoding of what it stores, and by default a
+    single bad value makes the whole query fail.
+    """
+    return data.decode("utf-8", "replace")
+
+
 def connect_readonly(db_path):
     """Open a database read-only; never creates or modifies a file"""
     uri = "file:" + quote(os.path.abspath(db_path)) + "?mode=ro"
@@ -36,6 +47,7 @@ def connect_readonly(db_path):
     # mode=ro only covers this file: ATTACH, and VACUUM INTO (which attaches
     # its output), could still create and write other files
     conn.set_authorizer(_deny_attach)
+    conn.text_factory = decode_text
     return conn
 
 
@@ -64,7 +76,8 @@ def build_where(columns, search_text, selected_column=None, exact=False):
     substring. Returns (clause, params), clause being "" when there is
     nothing to filter on.
     """
-    search_text = search_text.strip()
+    if not exact:  # An exact match includes any surrounding spaces
+        search_text = search_text.strip()
     if not search_text:
         return "", []
 
@@ -144,17 +157,39 @@ def csv_value(value):
     return value
 
 
+def is_database_file(db_path, path):
+    """True if path is the database, by any name, or one of SQLite's files beside it"""
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        database_file = os.path.realpath(db_path) + suffix
+        if os.path.realpath(path) == database_file:
+            return True
+        # Also catches hard links and case-insensitive file systems
+        if os.path.exists(path) and os.path.exists(database_file) \
+                and os.path.samefile(path, database_file):
+            return True
+    return False
+
+
 def export_csv(db_path, out_path, table, columns, search_text="",
                selected_column=None, order_by=None, descending=False, exact=False):
-    """Write every row matching the current view to out_path; returns row count"""
+    """Write every row matching the current view to out_path; returns row count.
+
+    out_path is only replaced once every row is written, so a failed export
+    leaves an existing file as it was.
+    """
+    if is_database_file(db_path, out_path):
+        raise ValueError("That is the database being viewed. Choose another file name.")
+
     query, _, params = build_table_queries(
         table, columns, search_text, selected_column, order_by, descending, limit=None,
         exact=exact)
 
+    out_path = os.path.realpath(out_path)  # Write through a symlink, don't replace it
+    partial_path = f"{out_path}.{uuid.uuid4().hex[:8]}.part"
     conn = connect_readonly(db_path)
     try:
         cursor = conn.execute(query, params)
-        with open(out_path, "w", newline="", encoding="utf-8") as f:
+        with open(partial_path, "x", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow([description[0] for description in cursor.description])
             row_count = 0
@@ -165,9 +200,14 @@ def export_csv(db_path, out_path, table, columns, search_text="",
                     break
                 writer.writerows([csv_value(v) for v in row] for row in rows)
                 row_count += len(rows)
+        if os.path.exists(out_path):
+            shutil.copymode(out_path, partial_path)
+        os.replace(partial_path, out_path)
         return row_count
     finally:
         conn.close()
+        if os.path.exists(partial_path):
+            os.remove(partial_path)
 
 
 def read_structure(db_path):
