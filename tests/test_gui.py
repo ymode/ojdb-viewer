@@ -527,6 +527,87 @@ def test_long_text_is_cut_short_in_the_grid_only(app, window, tmp_path):
     assert window.detail_text.toPlainText() == body
 
 
+@pytest.mark.parametrize("target", ["parent(code, n)", "PARENT"])
+def test_follow_composite_key(app, window, tmp_path, errors, monkeypatch, target):
+    path = make_db(tmp_path / "composite.db", f"""
+        CREATE TABLE Parent (N INTEGER, Code TEXT, PRIMARY KEY(Code, N));
+        CREATE TABLE child (num, tag, FOREIGN KEY(tag, num) REFERENCES {target});
+        INSERT INTO Parent VALUES (1, 'x'), (2, 'x'), (2, 'y');
+        INSERT INTO child VALUES (2, 'x'), (NULL, 'x'), (2, NULL);
+    """)
+    assert window.load_database(path)
+    window.select_table("child")
+    model, view = window.table_model, window.table_view
+    pump(app, lambda: not window.workers)
+    assert all("FK → Parent(Code, N)" in label for label in tree_labels(window.table_items["child"]))
+    valid = model.rows.index((2, "x"))
+    for col in (0, 1):
+        ref = window.reference_for(view, model.index(valid, col))
+        assert ref == ("Parent", ("Code", "N"), ("x", 2))
+        for row, values in enumerate(model.rows):
+            if None in values:
+                assert window.reference_for(view, model.index(row, col)) is None
+    assert window.reference_for(window.query_view, model.index(0, 0)) is None
+    window.follow_reference(*ref)
+    pump(app, lambda: not window.workers)
+    assert model.rows == [(2, "x")]
+    assert window.total_rows_label.text() == "Total: 1 rows"
+    assert not window.next_button.isEnabled()
+    assert window.key_label.isVisible() and "Code = 'x' AND N = 2" in window.key_label.text()
+    window.header_clicked(1)
+    window.rows_spinbox.setValue(10)
+    window.refresh_database()
+    pump(app, lambda: not window.workers)
+    assert model.rows == [(2, "x")]
+
+    out = tmp_path / "parent.csv"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
+    window.export_data()
+    pump(app, lambda: not window.workers)
+    with out.open(newline="", encoding="utf-8") as f:
+        assert list(csv.reader(f)) == [["N", "Code"], ["2", "x"]]
+
+    window.search_input.setText("y")
+    window.apply_filter()
+    pump(app, lambda: not window.workers)
+    assert model.rows == []
+    window.clear_filter_button.click()
+    pump(app, lambda: not window.workers)
+    assert len(model.rows) == 3 and not window.key_label.isVisible()
+    window.follow_reference(*ref)
+    window.select_table("child")
+    pump(app, lambda: not window.workers)
+    assert len(model.rows) == 3 and not window.key_label.isVisible()
+    assert not errors
+
+
+@pytest.mark.parametrize("number", [1, 2])
+def test_composite_menu_offers_each_constraint(app, window, tmp_path, monkeypatch, errors, number):
+    path = make_db(tmp_path / "shared.db", """
+        CREATE TABLE p (x, y, PRIMARY KEY(x, y));
+        CREATE TABLE c (x, a, b, FOREIGN KEY(x, a) REFERENCES p,
+                                 FOREIGN KEY(x, b) REFERENCES p);
+        INSERT INTO p VALUES ('', 1), ('', 2), ('x', 2);
+        INSERT INTO c VALUES ('', 1, 2);
+    """)
+    assert window.load_database(path)
+    window.select_table("c")
+    pump(app, lambda: not window.workers)
+
+    def choose(menu, pos):
+        actions = [a for a in menu.actions() if "Go to" in a.text()]
+        assert len(actions) == 2
+        assert all("x =" in a.text() for a in actions)
+        next(a for a in actions if f"y = {number}" in a.text()).trigger()
+
+    monkeypatch.setattr(sb.QMenu, "exec", choose)
+    view = window.table_view
+    window.show_cell_menu(view, view.visualRect(window.table_model.index(0, 0)).center())
+    pump(app, lambda: not window.workers)
+    assert window.table_model.rows == [("", number)]
+    assert not errors
+
+
 def test_follow_foreign_key_spelled_in_another_case(app, window, tmp_path, errors):
     path = make_db(tmp_path / "case.db", """
         CREATE TABLE Customers (ID INTEGER PRIMARY KEY, name TEXT);

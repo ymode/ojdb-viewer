@@ -4,6 +4,7 @@ OJDB Viewer (Our Jank Database Viewer)
 A Python Qt6 application for browsing SQLite database files.
 """
 
+import reprlib
 import sys
 import os
 import threading
@@ -184,6 +185,11 @@ def copy_selection(view):
     QApplication.clipboard().setText("\n".join(lines))
 
 
+def key_text(pairs):
+    """Short display labels only. Navigation always uses the raw values."""
+    return " AND ".join(f"{column} = {reprlib.repr(value)}" for column, value in pairs)
+
+
 def size_columns(view, column_names):
     """Fit columns to their content within sensible limits"""
     header = view.horizontalHeader()
@@ -308,7 +314,8 @@ class SQLiteBrowser(QMainWindow):
         self.export_worker = None  # The export in progress; one at a time
         self.structure = {"tables": [], "views": [], "indexes": []}
         self.table_items = {}  # Table/view name -> tree item
-        self.foreign_keys = {}  # Column of the current table -> (table, column) it references
+        self.foreign_keys = {}  # Column of the current table -> complete constraints
+        self.key_filter = ()
         self.sized_columns = None  # Column names the grid's widths were last fitted to
         
         # Debounce typing so each keystroke doesn't start a query
@@ -586,6 +593,7 @@ class SQLiteBrowser(QMainWindow):
         worker = ExportWorker(
             self.db_path, out_path,
             table=self.current_table, columns=self.current_columns,
+            key_filter=self.key_filter,
             search_text=self.search_input.text(),
             selected_column=self.column_combo.currentText(),
             order_by=self.sort_column, descending=self.sort_descending,
@@ -682,6 +690,12 @@ class SQLiteBrowser(QMainWindow):
         
         filter_layout.addStretch()
         layout.addLayout(filter_layout)
+
+        self.key_label = QLabel()
+        self.key_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.key_label.setWordWrap(True)
+        self.key_label.hide()
+        layout.addWidget(self.key_label)
         
         # Table view
         self.table_model = ResultModel(self)
@@ -949,15 +963,25 @@ class SQLiteBrowser(QMainWindow):
         self.detail_summary.setText(f"{model.columns[index.column()]}: {summary}")
         self.detail_text.setPlainText(text)
     
+    def references_for(self, view, index):
+        """Yield complete parent lookups for this cell, including overlapping keys."""
+        model = self.table_model
+        if view is not self.table_view or not index.isValid() or index.model() is not model:
+            return
+        row = dict(zip(model.columns, model.rows[index.row()]))
+        for fk in self.foreign_keys.get(model.columns[index.column()], ()):
+            values = tuple(row.get(name) for name in fk.columns)
+            if None in values:
+                continue  # SQLite requires no parent if any child component is NULL.
+            if len(values) == 1:
+                yield fk.table, fk.targets[0], values[0]
+            else:
+                yield fk.table, fk.targets, values
+
     def reference_for(self, view, index):
-        """(table, column, value) a data cell points at through a foreign key, or None"""
-        if view is not self.table_view or not index.isValid():
-            return None
-        value = self.table_model.value(index)
-        reference = self.foreign_keys.get(self.table_model.columns[index.column()])
-        if reference is None or value is None:
-            return None
-        return reference[0], reference[1], value
+        """The unique (table, column, value) lookup, or None if absent or ambiguous."""
+        references = list(self.references_for(view, index))
+        return references[0] if len(references) == 1 else None
     
     def show_cell_menu(self, view, pos):
         """Context menu for a result cell"""
@@ -969,18 +993,25 @@ class SQLiteBrowser(QMainWindow):
         menu.addAction("&Copy").triggered.connect(lambda: copy_selection(view))
         menu.addAction("View Cell &Details").triggered.connect(lambda: self.open_details(view, index))
         
-        reference = self.reference_for(view, index)
-        if reference:
+        for i, reference in enumerate(self.references_for(view, index)):
+            if i == 0:
+                menu.addSeparator()
             table, column, value = reference
-            menu.addSeparator()
-            action = menu.addAction(f"&Go to {table} where {column} = {value}")
-            action.triggered.connect(lambda: self.follow_reference(table, column, value))
+            condition = (key_text(zip(column, value)) if isinstance(column, tuple)
+                         else f"{column} = {value}")
+            label = f"{table} where {condition}".replace("&", "&&")
+            action = menu.addAction(f"&Go to {label}")
+            action.triggered.connect(lambda checked, ref=reference: self.follow_reference(*ref))
         
         menu.exec(view.viewport().mapToGlobal(pos))
     
     def follow_reference(self, table, column, value):
         """Jump to the row a foreign key points at"""
-        self.select_table(table, column=column, search_text=str(value), exact=True)
+        if isinstance(column, tuple):
+            if column and len(column) == len(value):
+                self.select_table(table, search_text="", key_filter=tuple(zip(column, value)))
+        else:
+            self.select_table(table, column=column, search_text=str(value), exact=True)
     
     def dragEnterEvent(self, event):
         """Accept files dragged onto the window"""
@@ -1051,6 +1082,7 @@ class SQLiteBrowser(QMainWindow):
         self.current_table = None
         self.current_columns = []
         self.foreign_keys = {}
+        self.set_key_filter(())
         self.request_id += 1  # Drop results still in flight
         self.table_model.set_results([], [])
         self.updating_combo = True
@@ -1101,7 +1133,12 @@ class SQLiteBrowser(QMainWindow):
                     is_pk = " (PK)" if column["pk"] else ""
                     is_nullable = " (NOT NULL)" if column["not_null"] else ""
                     is_generated = " (GENERATED)" if column["generated"] else ""
-                    is_fk = f" (FK → {column['fk'][0]}.{column['fk'][1]})" if column["fk"] else ""
+                    is_fk = ""
+                    for fk in column["references"]:
+                        if len(fk.targets) == 1:
+                            is_fk += f" (FK → {fk.table}.{fk.targets[0]})"
+                        else:
+                            is_fk += f" (FK → {fk.table}({', '.join(fk.targets)}))"
 
                     column_item = QTreeWidgetItem(table_item)
                     column_item.setText(0, f"{column['name']}: {column['type']}"
@@ -1149,11 +1186,18 @@ class SQLiteBrowser(QMainWindow):
         if data and data.get('type') == 'table':
             self.select_table(data['name'])
     
-    def select_table(self, name, column=None, search_text=None, exact=False):
+    def set_key_filter(self, pairs):
+        """Keep composite navigation separate from the editable text search."""
+        self.key_filter = pairs
+        self.key_label.setText("Foreign key: " + key_text(pairs))
+        self.key_label.setVisible(bool(pairs))
+
+    def select_table(self, name, column=None, search_text=None, exact=False, key_filter=()):
         """Show a table or view, optionally filtered.
         
         search_text=None keeps whatever is in the search box.
         """
+        self.set_key_filter(key_filter)
         self.current_table = name
         self.current_offset = 0
         self.sort_column = None
@@ -1184,6 +1228,7 @@ class SQLiteBrowser(QMainWindow):
         
         query, count_query, params = build_table_queries(
             self.current_table, self.current_columns,
+            key_filter=self.key_filter,
             search_text=self.search_input.text(),
             selected_column=self.column_combo.currentText(),
             order_by=self.sort_column, descending=self.sort_descending,
@@ -1264,7 +1309,8 @@ class SQLiteBrowser(QMainWindow):
                       if e["name"] == self.current_table), None)
         columns = entry["columns"] if entry else []
         self.current_columns = [column["name"] for column in columns]
-        self.foreign_keys = {column["name"]: column["fk"] for column in columns if column["fk"]}
+        self.foreign_keys = {column["name"]: column["references"] for column in columns
+                             if column["references"]}
         
         # Set flag to prevent recursion
         self.updating_combo = True
@@ -1310,6 +1356,7 @@ class SQLiteBrowser(QMainWindow):
     
     def clear_filter(self):
         """Clear search filter"""
+        self.set_key_filter(())
         self.updating_combo = True  # Reload once below, not once per widget
         self.search_input.clear()
         self.column_combo.setCurrentIndex(0)

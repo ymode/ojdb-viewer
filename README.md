@@ -62,6 +62,7 @@ python sqlite_browser.py
 - Double-click a cell, or press Ctrl+D, to open the Cell Details pane: full text, pretty-printed JSON, or a hex dump with a preview for image BLOBs
 - Very long text is cut short in the table (after 1,000 characters) so scrolling stays fast; Cell Details and copying always use the whole value
 - Right-click a value in a foreign key column and choose "Go to ..." to jump to the row it references
+- For a composite key, right-click any part to follow the full key. The key appears above the grid. Search narrows those results further, and Clear removes both filters.
 - Foreign key columns are marked `(FK → table.column)` in the tree
 - Navigate through large datasets using the Previous/Next pagination buttons
 - Adjust rows per page using the spinner control

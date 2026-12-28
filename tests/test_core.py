@@ -378,6 +378,65 @@ def test_queries_cannot_create_other_files(db_path, tmp_path):
         conn.close()
 
 
+def test_missing_key_column_does_not_broaden_results(db_path):
+    key = (("qty", 10), ("dropped", "dropped"))
+    query, count, params = build_table_queries("order", COLUMNS, key_filter=key)
+    assert run(db_path, query, params) == []
+    assert run(db_path, count, params) == [(0,)]
+
+
+def test_composite_foreign_keys_are_grouped_and_ordered(tmp_path):
+    path = tmp_path / "keys.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE Parent (N INTEGER, Code TEXT, PRIMARY KEY(Code, N));
+        CREATE TABLE child (a, b, c,
+            FOREIGN KEY (b, a) REFERENCES parent(n, CODE),
+            FOREIGN KEY (a, c) REFERENCES PARENT);
+        CREATE TABLE broken (a, b,
+            FOREIGN KEY (a) REFERENCES Parent,
+            FOREIGN KEY (a, b) REFERENCES Parent(Code, missing),
+            FOREIGN KEY (a, b) REFERENCES missing(Code, N));
+    """)
+    conn.close()
+    tables = {t["name"]: t for t in read_structure(str(path))["tables"]}
+    a, b, c = tables["child"]["columns"]
+    assert len(a["references"]) == 2
+    assert len({fk.id for fk in a["references"]}) == 2
+    assert set(a["references"]) == {*b["references"], *c["references"]}
+    assert {(fk.columns, fk.table, fk.targets) for fk in a["references"]} == {
+        (("b", "a"), "Parent", ("N", "Code")),
+        (("a", "c"), "Parent", ("Code", "N")),
+    }
+    assert all(not col["references"] for col in tables["broken"]["columns"])
+
+
+def test_key_filter_uses_native_values_for_pages_counts_and_export(tmp_path):
+    path = str(tmp_path / "typed.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE p ("a""b" TEXT COLLATE NOCASE, "order" BLOB, note TEXT);
+        INSERT INTO p VALUES (' X ', X'FF', 'a'), (' x ', X'FF', 'b'),
+                             (' x ', X'00', 'a'), ('x', X'FF', 'b');
+    """)
+    conn.close()
+    columns = ['a"b', "order", "note"]
+    key = (('a"b', " x "), ("order", b"\xff"))
+    options = dict(order_by="note", descending=True, key_filter=key)
+    query, count, params = build_table_queries("p", columns, limit=1, offset=1, **options)
+    assert params == [" x ", b"\xff"]
+    assert run(path, query, params) == [(" X ", b"\xff", "a")]
+    assert run(path, count, params) == [(2,)]
+    out = tmp_path / "keys.csv"
+    assert export_csv(path, str(out), "p", columns, **options) == 2
+    with out.open(newline="", encoding="utf-8") as f:
+        assert list(csv.reader(f)) == [columns, [" x ", "0xff", "b"], [" X ", "0xff", "a"]]
+    # A match in the last OR term must not bypass the key.
+    query, count, params = build_table_queries("p", columns, "b", **options)
+    assert run(path, query, params) == [(" x ", b"\xff", "b")]
+    assert run(path, count, params) == [(1,)]
+
+
 def test_foreign_keys_use_the_names_the_table_defines(tmp_path):
     # SQLite matches names case-insensitively, so a reference can be spelled
     # differently from the table and column it points at
